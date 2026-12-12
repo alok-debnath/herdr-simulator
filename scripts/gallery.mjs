@@ -15,6 +15,8 @@ export const assets = new Set(["preview.png"]);
 // Layout-only regions are dropped; pane-only regions, kept as comments in
 // the root recipe so GitHub hides them, are uncommented.
 export function paneRecipe(text) {
+  // Windows checkouts may use CRLF; the markers are matched on LF.
+  text = text.replaceAll("\r\n", "\n");
   for (const marker of ["<!-- layout-only -->", "<!-- pane-only"]) {
     if (!text.includes(marker)) throw new Error("RECIPE.md lost its " + marker + " markers");
   }

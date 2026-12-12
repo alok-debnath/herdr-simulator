@@ -20,6 +20,8 @@ test("pane recipe drops the layout and keeps pane-only text", () => {
   const text = paneRecipe("# Herdr Simulator\n<!-- layout-only -->\nL\n<!-- /layout-only -->\n<!-- pane-only\nP\n-->\nrest\n");
   assert.equal(text, "# Herdr Simulator pane\nP\nrest\n");
   assert.throws(() => paneRecipe("# Herdr Simulator\n"), /markers/);
+  const crlf = "# Herdr Simulator\n<!-- layout-only -->\nL\n<!-- /layout-only -->\n<!-- pane-only\nP\n-->\n".replaceAll("\n", "\r\n");
+  assert.equal(paneRecipe(crlf), "# Herdr Simulator pane\nP\n");
   const keys = JSON.parse(build()["keys.json"]);
   assert.deepEqual(Object.keys(keys), ["global"]);
   assert.ok(!build()["RECIPE.md"].includes("tabs-herdr-simulator"));
