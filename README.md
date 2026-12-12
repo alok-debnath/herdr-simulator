@@ -6,6 +6,18 @@ Run an Android emulator or iOS simulator beside your terminals in [Herdr Desktop
 
 This fork of [wobsoriano/herdr-sim](https://github.com/wobsoriano/herdr-sim) adds a cross-platform Android launcher, low-latency display modes, and touch mapping that follows the displayed frame’s rotation. It works with stock Herdr.
 
+## Quick install
+
+Open Herdr Desktop. With **Node.js 22.15+ and Git** on your PATH, run this in a terminal or PowerShell.
+
+```sh
+npx --allow-git=root --yes github:alok-debnath/herdr-simulator install
+```
+
+Choose **1** to keep your current layout and open a simulator pane, or **2** for the bundled layout with a **Simulator** tab next to Files and Changes. The installer asks before opening a pane or switching layouts. It adds missing `cmd-shift-s` bindings and keeps existing shortcuts. The command runs the [CLI](cli.mjs) directly from GitHub. The Git permission applies only to this invocation.
+
+For a noninteractive install, append `--pane-only` or `--layout`. Add `--open` to open the view immediately or `--no-shortcuts` to skip adding bindings. With no terminal attached, a fresh install defaults to pane only.
+
 ## Requirements
 
 Install **Node.js 22.15 or newer** and make sure Herdr can find it on your PATH. Node 24 is recommended for development.
@@ -20,38 +32,48 @@ For Android, install the SDK platform tools and emulator, then create a virtual 
 
 For iOS, install Xcode, a simulator runtime and npm. The first launch downloads [serve-sim](https://github.com/EvanBacon/serve-sim) through npm.
 
-## Install
+## Manage the simulator
 
-Open Herdr Desktop. In a terminal or PowerShell, clone the repository and choose one of the two installation options below.
+Use the same command with a different action. These commands work from any directory.
+
+```sh
+npx --allow-git=root --yes github:alok-debnath/herdr-simulator doctor
+npx --allow-git=root --yes github:alok-debnath/herdr-simulator update
+npx --allow-git=root --yes github:alok-debnath/herdr-simulator rollback
+npx --allow-git=root --yes github:alok-debnath/herdr-simulator uninstall
+```
+
+| Action | Effect |
+| --- | --- |
+| `doctor` | Checks Herdr, Android tools, available devices, Xcode on macOS and managed file integrity. |
+| `update` | Applies the downloaded package with your existing installation mode and shortcuts. Stops before overwriting edited files. |
+| `rollback` | Restores the previous update or mode change. One rollback is stored. Repeating an unchanged update preserves it. |
+| `uninstall` | Removes CLI additions and restores files that predated installation. Keeps user edits, unrelated files and runtime data. Switch away from the bundled layout first. |
+
+Run `install` again to change modes. If you previously used the manual installer, run `install` once to start managing that copy. The CLI saves a backup of the prior files, so uninstalling later restores the manual installation. Back up any customizations to the bundled layout before the first managed install.
+
+The CLI uses `~/.config/herdr-app` by default and honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. Keep `.herdr-simulator/install.json` inside that directory for rollback and restoration. To pin a version, replace the GitHub argument with `"github:alok-debnath/herdr-simulator#v1.0.0"`.
+
+### Open the view later
+
+With the [shortcut bindings](keys.json) installed, `cmd-shift-s` toggles the panel in the bundled layout and opens a pane in other layouts. You can also run either command while Herdr is open.
+
+```sh
+herdr-app do pane.split --direction right --mod herdr-simulator
+herdr-app do layout.switch --name herdr-simulator
+```
+
+The second command requires the bundled layout. For a custom layout, see [RECIPE.md](RECIPE.md).
+
+### From a local checkout
 
 ```sh
 git clone https://github.com/alok-debnath/herdr-simulator
 cd herdr-simulator
+node cli.mjs install
 ```
 
-### Keep your current layout
-
-```sh
-node install.mjs --pane-only
-herdr-app do pane.split --direction right --mod herdr-simulator
-```
-
-This installs just the simulator and screen mods. Run the second command again to open another pane.
-
-### Add a Simulator button to the tab bar
-
-```sh
-node install.mjs
-herdr-app do layout.switch --name herdr-simulator
-```
-
-Click **Simulator** next to Files and Changes to toggle the panel. Each space remembers whether its panel was open. The full installer also copies the custom tab bar and `herdr-simulator` layout. To integrate the panel into a custom layout, see [RECIPE.md](RECIPE.md).
-
-**Optional shortcut.** Merge the entries in [keys.json](keys.json) into your existing Herdr `keys.json`. With those bindings, `cmd-shift-s` toggles the panel in the bundled layout and opens a pane in other layouts. The installer leaves your shortcuts and settings alone.
-
-### Update
-
-From the repository directory, run `git pull --ff-only`, then repeat the same install command. Use `node install.mjs --pane-only` to preserve any local changes to the tab bar or layout. The installer defaults to `~/.config/herdr-app` and honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. If an existing Android helper is still running the previous version, close all views of that emulator for a few seconds and reopen them.
+To update from this checkout, run `git pull --ff-only`, then `node cli.mjs update`. The CLI always applies files from the package you run. The original `node install.mjs` and `node install.mjs --pane-only` commands remain available for unmanaged copies without shortcut setup or rollback.
 
 ## Controls
 
@@ -96,7 +118,7 @@ Screen and input traffic stays on the local machine. Android views share a helpe
 
 ## Development
 
-Run `node --test` with Node 24. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
+Run `node --test` with Node 24. Installer tests use temporary Herdr homes. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
 
 For a manual smoke test, switch modes, resize the panel, rotate during a drag, reconnect and close the last viewer. The bundled tab bar is based on Herdr 0.1.16 and may need updates when Herdr changes its tab bar.
 

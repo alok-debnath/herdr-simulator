@@ -8,7 +8,7 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 
 ![Herdr Simulator](preview.png)
 
-For installation, requirements and troubleshooting, see the [README](README.md). The shortcut behavior below assumes the optional [key bindings](keys.json) are installed.
+For installation, requirements and troubleshooting, see the [README](README.md). The CLI adds the [key bindings](keys.json) unless they conflict with existing ones or you pass `--no-shortcuts`.
 
 ## What you see
 
