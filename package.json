@@ -1,0 +1,16 @@
+{
+  "name": "herdr-simulator",
+  "version": "1.0.0",
+  "description": "Run Android emulators and iOS simulators inside Herdr Desktop",
+  "license": "MIT",
+  "repository": "github:alok-debnath/herdr-simulator",
+  "bin": { "herdr-simulator": "cli.mjs" },
+  "engines": { "node": ">=22.15.0" },
+  "scripts": { "test": "node --test" },
+  "files": [
+    "cli.mjs", "installer.mjs", "install.mjs", "keys.json", "layouts/herdr-simulator.json",
+    "mods/*/main.js", "mods/*/mod.json", "mods/herdr-simulator/*.mjs",
+    "mods/herdr-simulator/*.js", "mods/herdr-simulator/icons",
+    "mods/tabs-herdr-simulator/*.svg", "mods/tabs-herdr-simulator/LICENSE"
+  ]
+}
