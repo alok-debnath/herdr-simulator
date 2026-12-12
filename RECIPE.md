@@ -8,6 +8,8 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 
 ![Herdr Simulator](preview.png)
 
+For installation, requirements and troubleshooting, see the [README](README.md). The shortcut behavior below assumes the optional [key bindings](keys.json) are installed.
+
 ## What you see
 
 - **Everything of Herdr's `main` layout** (sidebar, tab bar, panes, status
@@ -16,16 +18,11 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
   (26px tall, 6px radius, `selected` background while its panel shows).
 - **The panel** (410px wide by default, 280 to 900px) shows the `herdr-simulator`
   view, top to bottom, with 8px padding and an 8px gap:
-  - **One 32px row**: at the left a 26px **Stop** button (14px `power` icon,
-    `ansi1` red on hover), then the **device selector** filling the row (32px
-    tall, 8px radius, `surface` background, 1px `border` border, `input` on
-    hover): a 15px `circle-check` icon (`ansi2` green while streaming,
-    `blocked` on an error, `dim` otherwise), the centered 13px text
-    `iPhone 17 • iOS 27.2` or `Pixel 6 • API 35` (the selector drops
-    "Android"), or `Select device`, and a 14px `chevrons-up-down` icon. Then
-    26px icon buttons (14px icons, `muted`, `hover` background, half opacity
-    until the device is live): Home (`house`), Lock (`lock`), **Volume** and
-    **Rotate**, and on iOS only Keyboard (`keyboard`). Each has a tooltip.
+  - **One 32px row** holds Stop, the device selector and the device controls.
+    The selector shows a 7px status dot, the device name and a dropdown icon.
+    At 420px and wider it includes the OS. With no selection it reads `Devices`.
+    Android adds Back before Home. Both platforms show Home, Lock, Volume
+    and Rotate. iOS adds Keyboard. Device controls are disabled until live.
   - **Volume's icon is the device's level** on Android: `volume-x` muted (0),
     `volume` up to a third, `volume-1` up to two thirds, `volume-2` above;
     the tooltip reads `Volume 7/15: click or scroll up to raise, right-click
@@ -66,8 +63,8 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 - **⌘⇧S in any other layout** splits the focused pane with a `herdr-simulator` pane.
   (`cmd` is Super on Linux.)
 - **While the panel is closed** or showing Files or Changes, its view stops
-  streaming and picks up within a second of showing again. Panes always
-  stream, since a pane can't tell whether its tab shows.
+  streaming and reconnects when shown again. Panes cannot detect inactive
+  tabs. All views pause when Herdr reports the whole window hidden.
 - **Picking a device** changes only that view. Each view (the panel, each
   pane) keeps its own choice in shared state; a view with none shows the
   device picked last anywhere at the moment it opened. A shut-down one boots:
@@ -76,7 +73,7 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 - **Stop** ends the stream, then shuts the device down: Android with
   `adb -s <serial> emu kill`, iOS with `simctl shutdown` (after killing its
   serve-sim). The view shows `Stopping …` until the list stops calling it
-  booted, then `… is shut down. Pick it again to boot it.` Stop is disabled
+  booted, then shows `… is off.` and a **Start device** button. Stop is disabled
   while no device runs.
 - **Volume**: click or wheel up presses volume up, right-click or wheel down
   volume down; a mouse wheel is one step per line, a touchpad one per 20px.
@@ -228,8 +225,7 @@ Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 - On Linux, with Herdr started without `ANDROID_HOME`, the picker lists the
   Android emulators and a running one streams.
 - Every published Android slot contains a valid PNG or BMP. A still screen writes no new frames.
-- Dragging a list in the panel scrolls it on the device, smoothly (about 45
-  distinct frames a second on Android), with no blank frames and no jumps back.
+- Dragging a list scrolls it smoothly with no blank frames or jumps back.
 - Rotate turns an Android emulator to landscape with landscape frames and
   phone-shaped corners, and back to portrait on the next press; its icon
   follows. A tap on a landscape app and on the sideways home screen both
