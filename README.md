@@ -1,6 +1,6 @@
 # Herdr Simulator
 
-Your iOS simulator and Android emulator, live inside [Herdr](https://herdr.dev), next to your code and terminals. Android works on Linux and macOS; iOS needs macOS.
+Your iOS simulator and Android emulator, live inside [Herdr](https://herdr.dev), next to your code and terminals. Android targets Linux, Windows and macOS. iOS requires macOS with Xcode.
 
 ![Herdr Simulator: the mod's rotate code, adb output, and an Android emulator streaming in the side panel](preview.png)
 
@@ -26,15 +26,16 @@ This is a fork of [wobsoriano/herdr-sim](https://github.com/wobsoriano/herdr-sim
 
 Ask your Herdr agent to "add the layout at github.com/alok-debnath/herdr-simulator".
 
-Or by hand:
+From a terminal or PowerShell with Node.js on your PATH, run
 
 ```sh
 git clone https://github.com/alok-debnath/herdr-simulator
 cd herdr-simulator
-cp -R mods/herdr-simulator mods/herdr-simulator-screen mods/tabs-herdr-simulator ~/.config/herdr-app/mods/
-cp layouts/herdr-simulator.json ~/.config/herdr-app/layouts/
+node install.mjs
 herdr-app do layout.switch --name herdr-simulator
 ```
+
+The installer copies the three mods and layout into Herdr’s configuration directory and honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. Use `node install.mjs --pane-only` to update only the simulator and screen mods.
 
 Then add the two shortcuts in [keys.json](keys.json) to `~/.config/herdr-app/keys.json`. In Herdr, the layout and the mod are both named `herdr-simulator`.
 
@@ -44,8 +45,16 @@ Install by copying, not by linking: Herdr loads a linked mod's code but not its 
 
 ### What you need
 
-- **Android, on Linux or macOS:** the Android SDK with at least one emulator image built for your machine's CPU, Node, and `nc`. The SDK is found from `ANDROID_HOME`, then `ANDROID_SDK_ROOT`, then `~/Android/Sdk` (Linux) or `~/Library/Android/sdk` (macOS), so Herdr doesn't need `ANDROID_HOME` set.
-- **iOS, on macOS:** Xcode with at least one simulator, and Node.
+- **Android on Linux, macOS and Windows** needs the Android SDK with platform tools, an emulator and an AVD matching the host CPU. Install Node.js 22.15 or newer. The launcher checks `ANDROID_HOME`, then `ANDROID_SDK_ROOT`. Its defaults are `~/Android/Sdk` on Linux, `~/Library/Android/sdk` on macOS and `%LOCALAPPDATA%\Android\Sdk` on Windows. It also honors `ANDROID_AVD_HOME`.
+- **iOS on macOS** needs Xcode with a simulator and Node.js with npm.
+
+## Display modes
+
+Open the device picker while a device is running. The readout shows the frame format, resolution when available, and frames submitted to Herdr per second. Android can also report the age of the latest submitted frame. This excludes the final decoding, drawing and monitor refresh. An idle screen may show zero updates.
+
+- **Low latency** lets a local helper prepare images while Herdr draws the previous frame. On Linux, Android can write raw pixels to a private shared memory buffer, shown as **RGBA**. If that fails the helper switches to PNG. Android adjusts capture size after panel resizes and shares the largest requested size across viewers. When every viewer is unfocused, the helper limits low-latency updates to 24 fps.
+- **Compatibility** streams image bytes through the mod. Switch by clicking **Display** if your filesystem or Herdr build has trouble showing the linked images. Other open views pick up the preference on their next connection. On a build exposing `setImage`, the simulator sends frames directly to that API.
+- **Reconnect display** refreshes an Android session and its input coordinates without shutting down the emulator.
 
 ## Use it
 
@@ -69,17 +78,23 @@ Herdr Simulator sends nothing over the internet itself.
 
 - For iOS it runs Xcode's simulator tools and [serve-sim](https://github.com/EvanBacon/serve-sim), which downloads from npm the first time.
 - For Android it runs `adb` and the emulator from your Android SDK, plus a small helper that comes with the mod. The helper reads the emulator's screen over its local gRPC port and serves it on `127.0.0.1`.
-- It saves the latest frames of the screen as image files in its own folder, because Herdr shows pictures from files.
+- On Linux, Android uses a private directory in `$XDG_RUNTIME_DIR` on tmpfs. Views share the same images. The helper removes those images and their links when the last low-latency view disconnects. Without private tmpfs, the helper can use a hidden folder and hard links inside the screen mod. Compatibility mode stores recent images in that mod. A forced termination can leave images behind.
 - On Android it turns on auto-rotate, so apps turn with the device.
 
 ## Limits
 
-- The picture is about 0.12 seconds behind the device, because Herdr takes about that long to show a changed image, and a mod can only show pictures from files. Taps and typing reach the device right away.
+- Compatibility mode waits 100 ms per frame for the image cache to refresh. Low-latency mode waits once at startup. Capture, decoding and painting still take time.
 - On Android, apps that lock themselves to portrait, the home screen among them, show sideways in landscape, as they would on a phone you turned.
 - Volume levels are shown on Android only. On iOS the button keeps one icon.
-- Tested with Herdr 0.1.16 and the Android emulator on Linux (x86_64). The iOS path is unchanged from the original, which was tested with Herdr 0.1.13 and Xcode 27.
+- Tested with Herdr 0.1.21 and the Android emulator on Linux (x86_64). The Windows and macOS desktop paths still need native verification. The iOS relay has been exercised against a synthetic MJPEG server.
 - The Simulator button lives in a copy of Herdr 0.1.16's tab bar. If a Herdr update changes the tab bar, this copy keeps the old one until it's updated here.
 - Showing an iPhone takes about 175 MB of memory.
+
+## Verification
+
+Run `node --test` with Node 24. The suite includes an HTTP/2 emulator fixture, an MJPEG relay fixture, display rotation, gesture ordering, startup, SDK paths and cleanup. CI runs the portable suite on Linux, macOS and Windows. A native smoke test should include switching modes, resizing the panel, rotating during a drag, reconnecting, and closing the last viewer.
+
+In a Linux headless Herdr 0.1.21 window with a read-only Pixel 6 emulator, the median time from a synthetic mouse press to Android’s visible touch marker was **53.5 ms** using shared RGBA and **154 ms** in compatibility mode. Each mode had eight presses. The test sampled the window’s pixels, excluding physical display scanout. App-specific transitions can take longer.
 
 ## What's different here
 
@@ -87,9 +102,9 @@ Changes from [wobsoriano/herdr-sim](https://github.com/wobsoriano/herdr-sim):
 
 - **Android on Linux.** The SDK falls back to `~/Android/Sdk`, the helper finds the running emulator under `$XDG_RUNTIME_DIR/avd/running`, and iOS is only listed on macOS, so a missing `xcrun` doesn't hide the Android devices.
 - **Android frames show.** The helper used Node's `http` server, whose chunked encoding put chunk sizes inside every frame, so no frame was a valid image. It now writes the stream to the socket directly.
-- **Smoother and lighter.** A still screen sends nothing (identical frames are skipped), frames are written up to 50 times a second instead of 30, and slow viewers keep only the latest pending frame. Herdr builds with `setImage` use memory directly. The file fallback waits 100 ms for the image cache to refresh.
+- **Smoother and lighter.** A still screen sends nothing (identical frames are skipped), and slow viewers keep only the latest pending frame. Herdr builds with `setImage` use memory directly. The file fallback waits 100 ms for the image cache to refresh.
 - **Native-speed input on Android.** Taps, drags, keys and the wheel go to the emulator over its own gRPC connection, about 0.3 ms each, instead of starting an `adb` process per event (about 16 ms). Drags follow the pointer, and Ctrl and Alt combinations reach the device.
-- **Real rotation on Android.** Rotate turns the emulator itself, so frames come the right way up and sharp both ways (540×1200 or 1200×540). Taps land where you point, in portrait-locked apps too.
+- **Real rotation on Android.** Rotate turns the emulator itself, so frames come the right way up and sharp both ways at a resolution chosen for the panel. Taps land where you point, in portrait-locked apps too.
 - **Stop button**, **one Volume button** with a level icon, and a **Rotate icon** that shows the orientation.
 - **More room for the screen.** One 32px row for the picker and buttons, thinner padding and bezel, and a 410px panel.
 - **Tab bar rebuilt** from Herdr 0.1.16's, so tab titles and wheel scrolling match current Herdr.

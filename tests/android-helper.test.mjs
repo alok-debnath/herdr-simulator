@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http2";
+import { createConnection } from "node:net";
+import { fork } from "node:child_process";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { setTimeout as pause } from "node:timers/promises";
+
+test("Android bridge streams to two views, resizes and releases a disconnected touch", { timeout: 10000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "sim test "));
+  const mod = join(home, "mods", "herdr-simulator");
+  const folder = join(home, "mods", "herdr-simulator-screen");
+  const discovery = join(home, "avd", "running");
+  mkdirSync(discovery, { recursive: true });
+  mkdirSync(folder, { recursive: true });
+  cpSync(new URL("../mods/herdr-simulator/", import.meta.url), mod, { recursive: true });
+
+  const server = createServer();
+  const calls = [];
+  const png = Buffer.alloc(24);
+  png.writeUInt32BE(540, 16);
+  png.writeUInt32BE(1200, 20);
+  const img = Buffer.from([10, 4, 18, 2, 8, 3, 34, png.length, ...png]);
+  server.on("stream", (stream, headers) => {
+    stream.on("error", () => {});
+    const body = [];
+    stream.on("data", (bytes) => body.push(bytes));
+    stream.on("end", () => {
+      const method = headers[":path"].split("/").pop();
+      calls.push([method, Buffer.concat(body)]);
+      stream.respond({ ":status": 200, "content-type": "application/grpc" });
+      if (method === "streamScreenshot") {
+        stream.write(Buffer.from([0, 0, 0, 0, img.length]));
+        stream.write(img);
+      } else stream.end();
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  writeFileSync(join(discovery, "pid_test.ini"), "port.serial=7777\r\ngrpc.port=" + server.address().port + "\r\n");
+  const child = fork(join(mod, "android-stream.mjs"), ["7777", "0", "432"], {
+    env: { ...process.env, XDG_RUNTIME_DIR: home }, stdio: ["ignore", "ignore", "inherit", "ipc"],
+  });
+  const sockets = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy();
+    server.close();
+    if (child.exitCode === null && child.signalCode === null) {
+      const done = once(child, "exit");
+      child.kill();
+      await done;
+    }
+    rmSync(home, { recursive: true, force: true });
+  });
+  const [port] = await once(child, "message");
+  function connect() {
+    const s = createConnection(port, "127.0.0.1");
+    sockets.push(s);
+    return s;
+  }
+  const view = connect();
+  let seen = "";
+  view.on("data", (data) => { seen += data; });
+  view.write("GET /ram/" + encodeURIComponent(home.replaceAll("\\", "/")) + " HTTP/1.1\r\n");
+  view.write("X-Width: 432\r\n\r\n");
+  async function until(condition) {
+    for (let i = 0; i < 150; i++) {
+      if (condition()) return;
+      await pause(20);
+    }
+    assert.fail("Timed out waiting for the bridge");
+  }
+  await until(() => seen.includes("X-Slot: 0 540 1200"));
+  assert.match(seen, /X-Rotation: 3/);
+  assert.deepEqual(readFileSync(join(folder, "ram-7777-0.jpg")), png);
+  const before = calls.length;
+  view.write("VIEW 528 60\n");
+  await until(() => calls.length > before);
+  const direct = connect();
+  const data = [];
+  direct.on("data", (bytes) => data.push(bytes));
+  direct.write("GET /stream HTTP/1.1\r\n\r\n");
+  await until(() => Buffer.concat(data).includes(png));
+  const input = connect();
+  input.write("IN");
+  input.write('PUT\n{"t":"touch","x":5,"y":7,"p":1}\n');
+  const touches = () => calls.filter(([method]) => method === "sendTouch");
+  await until(() => touches().length === 1);
+  input.end();
+  await until(() => touches().length === 2);
+  assert.deepEqual(touches().map(([, bytes]) => bytes.at(-1)), [1, 0]);
+});

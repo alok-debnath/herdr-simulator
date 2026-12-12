@@ -5,9 +5,10 @@ import * as host from "herdr";
 import net from "net";
 import { writeFile } from "fs/promises";
 import { serveSim, startHelper, keyUsages, touchEdge } from "./serve-sim.js";
-import { SDK, startAndroid, serialOf } from "./android.js";
+import { tools } from "./tools.js";
+import { listEmulators, startAndroid, bootAndroid, stopAndroid } from "./android.js";
 
-// Frames (serve-sim's MJPEG on iOS, android-stream.mjs's PNGs on Android) go to another mod's folder. Herdr refreshes
+// Portable fallback for MJPEG and PNG. Herdr refreshes
 // images under mods/ when they change, but a write inside this mod's own
 // folder would reload this mod. A changed image keeps its old picture for
 // ~100 ms, then reloads, blank meanwhile. So frames rotate through a ring of
@@ -30,6 +31,7 @@ const FRAME_MS = 20;
 // a pick in another view doesn't move it; else it shows the first booted one.
 const CHOICES = "herdr-simulator.devices";
 const LAST_PICKED = "herdr-simulator.device";
+const COMPATIBILITY = "herdr-simulator.compatibility";
 // Slots taken by open panes. globalThis is shared by every copy and starts
 // empty when Herdr does.
 const panes = (globalThis.__herdrSimulatorPanes ??= new Set());
@@ -106,43 +108,11 @@ async function listSimulators() {
     .sort((a, b) => b.os.localeCompare(a.os, undefined, { numeric: true }) || a.name.localeCompare(b.name));
 }
 
-// Prints "host <arch>", "avd <name> <abi> <api level>" per emulator, then
-// "on <name>" per running one.
-const LIST_AVDS = `${SDK}
-[ -x "$sdk/emulator/emulator" ] || exit 0
-echo "host $(uname -m)"
-for a in $("$sdk/emulator/emulator" -list-avds 2>/dev/null | grep -E '^[A-Za-z0-9._-]+$'); do
-  c="$HOME/.android/avd/$a.avd/config.ini"
-  echo "avd $a $(sed -n 's|^abi.type=||p' "$c" 2>/dev/null) $(sed -n 's|^image.sysdir.1=system-images/android-\\([0-9]*\\).*|\\1|p' "$c" 2>/dev/null)"
-done
-for s in $("$sdk/platform-tools/adb" devices 2>/dev/null | awk '/^emulator-/ {print $1}'); do
-  echo "on $("$sdk/platform-tools/adb" -s "$s" emu avd name 2>/dev/null | head -1 | tr -d '\\r')"
-done`;
-
-async function listEmulators() {
-  const r = await exec("sh", ["-c", LIST_AVDS]);
-  const lines = r.stdout.split("\n").map((l) => l.trim().split(" "));
-  const running = new Set(lines.filter(([kind]) => kind === "on").map(([, name]) => name));
-  // The emulator only runs images built for the Mac's own CPU.
-  const host = lines.find(([kind]) => kind === "host")?.[1] === "arm64" ? "arm" : "x86";
-  return lines.filter(([kind]) => kind === "avd").map(([, name, abi, api]) => ({
-    platform: "android", id: `avd:${name}`, avd: name, name: name.replaceAll("_", " "),
-    os: api ? `Android API ${api}` : "Android", booted: running.has(name),
-    unusable: abi && !abi.startsWith(host) ? `${abi} image, can't run on this machine` : null,
-  }));
-}
-
 // Grouped in the picker in this order. `start` opens a session: the device, its
 // input, and the host, port and path of a multipart stream of its frames.
 const PLATFORMS = [
   { id: "android", label: "Android", icon: "android", list: listEmulators,
-    boot: (d) => exec("sh", ["-c", `${SDK}; nohup "$sdk/emulator/emulator" -avd "$1" -no-window -no-audio >/dev/null 2>&1 &`, "sh", d.avd]),
-    // The emulator's console kill shuts it down cleanly, as closing its window would.
-    stop: async (d) => {
-      const serial = await serialOf(d.avd);
-      if (serial) await exec("sh", ["-c", `${SDK}; exec "$sdk/platform-tools/adb" -s "$1" emu kill`, "sh", serial]);
-    },
-    start: startAndroid },
+    boot: bootAndroid, stop: stopAndroid, start: startAndroid },
   { id: "ios", label: "iOS", icon: "apple", list: listSimulators,
     boot: (d) => exec("xcrun", ["simctl", "boot", d.id]),
     stop: (d) => exec("xcrun", ["simctl", "shutdown", d.id]),
@@ -152,7 +122,12 @@ const platformOf = (d) => PLATFORMS.find((p) => p.id === d.platform);
 
 async function listDevices() {
   const macos = window()?.platform === "macos";
-  return (await Promise.all(PLATFORMS.filter((p) => macos || p.id !== "ios").map((p) => p.list()))).flat();
+  if (!macos) return listEmulators();
+  // A missing Xcode installation must not block Android, or vice versa.
+  const results = await Promise.allSettled(PLATFORMS.map((p) => p.list()));
+  const devices = results.flatMap((r) => r.status === "fulfilled" ? r.value : []);
+  if (!devices.length && results.every((r) => r.status === "rejected")) throw results[0].reason;
+  return devices;
 }
 
 function headerEnd(buf, len) {
@@ -197,8 +172,12 @@ export default class Simulator extends View {
     this.frames = frameFiles(this.view);
     this.opened = shared(LAST_PICKED);
     // Indexes into this.frames, bottom to top; the last is on show.
-    this.stack = this.frames.map((_, i) => i);
+    this.stack = [];
     this.next = 0;
+    this.rate = 0;
+    this.count = 0;
+    this.sampleTime = Date.now();
+    this.ramPaths = null;
     this.aspect = 1260 / 2736;
     this.size = { width: 360, height: 720 };
     this.focus = cx.focus_handle();
@@ -211,8 +190,16 @@ export default class Simulator extends View {
     // A static screen may never unblock socket.read when the panel hides.
     cx.timer.every(250, () => {
       if (this.socket && this.hidden()) this.socket.close();
+      else if (this.socket && this.session?.device.platform === "android") this.updateViewport();
     });
-    cx.timer.every(5000, (cx) => { if (this.phase.kind === "live") this.readVolume(cx); });
+    cx.timer.every(1000, (cx) => {
+      const now = Date.now();
+      this.rate = Math.round(1000 * this.count / Math.max(1, now - this.sampleTime));
+      this.count = 0;
+      this.sampleTime = now;
+      if (this.picking) cx.notify();
+    });
+    cx.timer.every(5000, (cx) => { if (this.socket && this.phase.kind === "live") this.readVolume(cx); });
     cx.spawn(async (cx) => {
       for (;;) {
         if ((await nextCommand()) === "focus") this.focus.focus();
@@ -262,7 +249,11 @@ export default class Simulator extends View {
     if (!device.booted && !this.booting.has(device.id)) {
       this.booting.add(device.id);
       cx.notify();
-      await platformOf(device).boot(device);
+      try { await platformOf(device).boot(device); }
+      catch (error) {
+        this.booting.delete(device.id);
+        this.set({ kind: "error", device, message: error.message }, cx);
+      }
     }
   }
 
@@ -311,6 +302,27 @@ export default class Simulator extends View {
     });
   }
 
+  captureWidth() {
+    // Quantize to avoid restarting capture on every pixel of a resize.
+    const short = Math.min(this.size.width - 28, (this.size.height - 68) * 0.45);
+    return clamp(Math.ceil(short * 1.2 / 48) * 48, 288, 720);
+  }
+
+  updateViewport() {
+    const width = this.captureWidth();
+    const fps = window()?.active === false ? 24 : 60;
+    const value = `${width} ${fps}`;
+    if (value === this.viewport) return;
+    // Wait for the size to settle instead of reconfiguring for every
+    // intermediate width while a divider moves.
+    if (this.requested !== value) {
+      this.requested = value;
+      return;
+    }
+    this.viewport = value;
+    this.socket.write(`VIEW ${value}\n`).catch(() => {});
+  }
+
   async connect(device, cx) {
     const platform = platformOf(device);
     const android = device.platform === "android";
@@ -321,7 +333,7 @@ export default class Simulator extends View {
       this.set({ kind: "starting", device }, cx);
     }
     const session = android
-      ? await platform.start(device, (ms) => this.wait(cx, ms), active)
+      ? await platform.start(device, (ms) => this.wait(cx, ms), active, this.captureWidth())
       : await platform.start(device);
     if (android && session && !active()) {
       session.input.close();
@@ -357,7 +369,7 @@ export default class Simulator extends View {
         }
         if (!device.booted) {
           this.set({ kind: this.booting.has(device.id) ? "booting" : "shutdown", device }, cx);
-          await this.wait(cx, 500);
+          await this.wait(cx, this.booting.has(device.id) ? 500 : 2000);
           continue;
         }
         this.booting.delete(device.id);
@@ -390,9 +402,23 @@ export default class Simulator extends View {
   async stream(cx) {
     const session = this.session;
     const { device, host, port, path } = session;
-    const socket = await net.connect(host, port);
+    const android = device.platform === "android";
+    const slots = !setImage && !shared(COMPATIBILITY);
+    const slotGroup = android ? session.serial.slice(9) : `ios-${this.view}`;
+    let relay, socket;
+    if (!android && slots && !session.relayFailed) {
+      try {
+        const local = await tools("ios-stream", session.base + "/stream.mjpeg", slotGroup);
+        socket = await net.connect("127.0.0.1", local);
+        relay = true;
+      } catch { session.relayFailed = true; }
+    }
+    socket ??= await net.connect(host, port);
+    if (this.closed || this.session !== session) return socket.close();
     this.socket = socket;
-    let buf = new Uint8Array(1 << 20);
+    const useRam = slots && (android || relay);
+    const endpoint = useRam && android ? `/ram/${encodeURIComponent(appHome().replaceAll("\\", "/"))}` : path;
+    let buf = new Uint8Array(useRam ? 4096 : 1 << 20);
     let len = 0;
     // Keep reading while the host writes or decodes. Only one pending
     // frame survives, even if an animation outruns the renderer.
@@ -404,10 +430,25 @@ export default class Simulator extends View {
     const show = (frame, slot, cx) => {
       if (!active()) return;
       const changed = (frame.aspect > 1) !== (this.aspect > 1);
+      const sameScreen = !changed && this.phase.kind === "live" && this.phase.device?.id === device.id;
       if (changed || (frame.turned != null && session.input.turned !== frame.turned)) this.lift(null);
       session.input.showFrame?.(frame.turned, changed);
       this.aspect = frame.aspect;
-      if (slot != null) this.stack = [...this.stack.filter((i) => i !== slot), slot];
+      this.count++;
+      this.frameSize = frame.size;
+      this.format = frame.format;
+      const age = Date.now() - frame.captured;
+      this.age = age >= 0 && age < 2000 ? Math.round(age) : null;
+      // Keep two previous frames underneath while GPUI decodes the newest.
+      if (frame.path) {
+        const prior = sameScreen ? this.ramPaths ?? [] : [];
+        this.ramPaths = [...prior.slice(-2), frame.path];
+      } else this.ramPaths = null;
+      if (slot != null) {
+        // Never display files left by a previous device or unwritten slots.
+        const prior = sameScreen ? this.stack : [];
+        this.stack = [...prior.filter((i) => i !== slot), slot];
+      } else this.stack = [];
       this.phase = { kind: "live", device };
       cx.notify();
     };
@@ -417,7 +458,9 @@ export default class Simulator extends View {
         if (!active()) return;
         const frame = latest;
         latest = null;
-        if (setImage) {
+        if (frame.path) {
+          show(frame, null, cx);
+        } else if (setImage) {
           if (await setImage(livePath(this.view), frame.bytes)) show(frame, null, cx);
         } else {
           due = Date.now() + FRAME_MS;
@@ -438,7 +481,10 @@ export default class Simulator extends View {
       });
     };
     try {
-      await socket.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      const width = this.captureWidth();
+      this.viewport = `${width} 60`;
+      const request = device.platform === "android" ? `X-Width: ${width}\r\n` : "";
+      await socket.write(`GET ${endpoint} HTTP/1.1\r\nHost: ${host}\r\n${request}\r\n`);
       for (;;) {
         // A read on a socket closed here (a pick, a repair) ends the stream like EOF.
         const chunk = await socket.read(1 << 19).catch(() => null);
@@ -452,16 +498,30 @@ export default class Simulator extends View {
         len += chunk.length;
         for (;;) {
           const head = headerEnd(buf, Math.min(len, 4096));
-          if (head < 0) break;
+          if (head < 0) {
+            if (len >= 4096) throw new Error("Invalid simulator stream");
+            break;
+          }
           const header = String.fromCharCode(...buf.subarray(0, head));
           const length = /Content-Length: (\d+)/i.exec(header);
           const start = head + 4;
           const end = length ? start + Number(length[1]) : start;
+          if (end > 32 * 1024 * 1024 + 4096) throw new Error("Frame exceeds display limit");
           if (len < end) break;
           if (length) {
-            const bytes = buf.slice(start, end);
             const rotation = /X-Rotation: ([0-3])/i.exec(header);
-            latest = { bytes, aspect: imageAspect(bytes) ?? this.aspect, turned: rotation ? Number(rotation[1]) : null };
+            const turned = rotation ? Number(rotation[1]) : null;
+            const capture = /X-Capture: (\d+) (raw|png)/i.exec(header);
+            const captured = capture ? Number(capture[1]) / 1000 : undefined;
+            const slot = useRam && /X-Slot: (\d+) (\d+) (\d+)/i.exec(header);
+            if (slot && Number(slot[1]) < 16 && Number(slot[2]) && Number(slot[3])) {
+              const file = `ram-${slotGroup}-${slot[1]}.jpg`;
+              latest = { path: `mods/herdr-simulator-screen/${file}`, aspect: Number(slot[2]) / Number(slot[3]),
+                turned, captured, size: `${slot[2]}×${slot[3]}`, format: !android ? "MJPEG" : capture?.[2] === "raw" ? "RGBA" : "PNG" };
+            } else if (end > start) {
+              const bytes = buf.slice(start, end);
+              latest = { bytes, aspect: imageAspect(bytes) ?? this.aspect, turned, captured, format: device.platform === "ios" ? "MJPEG" : "PNG" };
+            }
           }
           buf.copyWithin(0, end, len);
           len -= end;
@@ -471,7 +531,20 @@ export default class Simulator extends View {
     } finally {
       socket.close();
       this.socket = null;
+      // The helper releases its links when the last viewer leaves. Drop
+      // their image elements before the watcher tries to reload them.
+      if (this.ramPaths) {
+        this.ramPaths = null;
+        if (!this.closed && this.phase.kind === "live") {
+          this.lift(null);
+          this.set({ kind: "starting", device }, cx);
+        }
+      }
       await painting;
+    }
+    // Reconnect directly if the relay could not parse this serve-sim version.
+    if (relay && !this.closed && !this.hidden() && !this.repairing && !shared(COMPATIBILITY)) {
+      session.relayFailed = true;
     }
     if (failure) throw failure;
   }
@@ -609,6 +682,29 @@ export default class Simulator extends View {
           .child(div().text_size(11).text_color(t.dim).child(d.unusable ? `${d.os} · ${d.unusable}` : d.os)))
         .when(d.id === target?.id, (el) => el.child(svg(`${ICONS}/check.svg`).size(14).mt(2).flex_none().text_color(t.foreground)))),
     ]);
+    if (this.phase.kind === "live") {
+      const stats = [this.format, this.frameSize, this.rate ? `${this.rate} fps` : "Idle",
+        this.rate && this.age != null ? `${this.age} ms` : null].filter(Boolean).join(" · ");
+      rows.push(div().id("sim-stats").px(12).py(6).text_size(11).text_color(t.muted)
+        .tooltip("Frames submitted to Herdr per second and the last frame’s age at submission. Excludes final decoding and display.")
+        .child(stats));
+    }
+    if (target && this.phase.kind === "live" && !setImage) {
+      const compatibility = !!shared(COMPATIBILITY);
+      rows.push(h_flex().id("sim-display-mode").mx(4).px(8).py(8).gap(8).items_center().rounded(6)
+        .cursor_pointer().hover((el) => el.bg(t.hover))
+        .tooltip(compatibility ? "Try the low-latency display" : "Use the original display if the picture freezes or flickers")
+        .on_click((_e, cx) => {
+          setShared(COMPATIBILITY, !compatibility);
+          if (this.session) this.session.relayFailed = false;
+          this.picking = false;
+          this.lift(null);
+          this.socket?.close();
+          cx.notify();
+        })
+        .child(div().flex_1().text_size(13).text_color(t.foreground).child("Display"))
+        .child(div().text_size(12).text_color(t.muted).child(this.ramPaths ? "Low latency" : compatibility ? "Compatibility" : "Automatic")));
+    }
     if (target?.platform === "android" && this.phase.kind === "live") {
       rows.push(div().h(1).mx(8).my(4).bg(t.border),
         h_flex().id("reconnect").mx(4).px(8).py(8).gap(8).items_center().rounded(6).cursor_pointer()
@@ -703,7 +799,7 @@ export default class Simulator extends View {
     return div().id("screen").flex_none().relative().w(w).h(h)
       .children(setImage
         ? [image(livePath(this.view)).absolute().top(0).left(0).w(w).h(h).rounded(radius)]
-        : this.stack.map((i) => image(this.frames[i]).absolute().top(0).left(0).w(w).h(h).rounded(radius)))
+        : (this.ramPaths ?? this.stack.map((i) => this.frames[i])).map((path) => image(path).absolute().top(0).left(0).w(w).h(h).rounded(radius)))
       .on_mouse_down("left", (e, cx) => {
         if (this.picking) { this.picking = false; cx.notify(); return; }
         this.focus.focus();
@@ -714,8 +810,9 @@ export default class Simulator extends View {
         input.touch("begin", p, this.touch.edge);
       })
       .on_mouse_move((e) => {
+        if (!this.touch) return;
         const p = fraction(e);
-        if (!this.touch || !p) return;
+        if (!p || (p.x === this.touch.x && p.y === this.touch.y)) return;
         Object.assign(this.touch, p);
         this.session?.input.touch("move", p, this.touch.edge);
       })
@@ -724,7 +821,7 @@ export default class Simulator extends View {
       .on_scroll_wheel((e) => {
         const p = fraction(e);
         const input = this.session?.input;
-        if (!p || !input) return;
+        if (!p || !input || this.touch || this.picking) return;
         const d = e.delta_lines ? { x: e.delta_lines.x * LINE, y: e.delta_lines.y * LINE } : e.delta;
         input.scroll(-d.x / e.bounds.width, -d.y / e.bounds.height, p);
       });

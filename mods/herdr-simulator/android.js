@@ -1,11 +1,16 @@
-import { exec, appHome } from "herdr";
+import { exec } from "herdr";
 import net from "net";
+import { InputQueue } from "./input-queue.js";
 
-// Linux: Android Studio puts the SDK in ~/Android/Sdk, and Herdr may start without ANDROID_HOME.
-export const SDK = 'sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"; [ -n "$sdk" ] || { [ -d "$HOME/Android/Sdk" ] && sdk="$HOME/Android/Sdk" || sdk="$HOME/Library/Android/sdk"; }';
+import { tools } from "./tools.js";
 
-// Runs `adb -s <serial> <args...>` through sh so the SDK path resolves as in a terminal.
-const adb = (serial, args) => exec("sh", ["-c", `${SDK}; s="$1"; shift; exec "$sdk/platform-tools/adb" -s "$s" "$@"`, "sh", serial, ...args]);
+const adb = (bin, serial, args) => exec(bin, ["-s", serial, ...args], { timeout: 7000 });
+export const listEmulators = () => tools("list");
+export const bootAndroid = (device) => tools("boot", device.avd);
+export async function stopAndroid(device) {
+  const serial = await tools("serial", device.avd);
+  if (serial) await adb(device.adb, serial, ["emu", "kill"]);
+}
 
 // USB HID keyboard usages (what the key handler produces) -> Android key codes.
 const KEYCODES = {
@@ -19,15 +24,6 @@ const SHIFT = 225;
 const MODIFIERS = new Set([224, 225, 226, 227]);
 const BUTTONS = { back: 4, home: 3, lock: 26 };
 const VOLUME = { 233: 24, 234: 25 };
-
-// The emulator's serial (emulator-5554) for an AVD name, or null when it isn't running.
-export async function serialOf(avd) {
-  const r = await exec("sh", ["-c", `${SDK}
-for s in $("$sdk/platform-tools/adb" devices | awk '/^emulator-/ {print $1}'); do
-  [ "$("$sdk/platform-tools/adb" -s "$s" emu avd name 2>/dev/null | head -1 | tr -d '\\r')" = "$1" ] && echo "$s" && exit 0
-done`, "sh", avd]);
-  return r.stdout.trim() || null;
-}
 
 // ADB can see an emulator well before Android's window manager is ready.
 // Keep the same loading view and poll just the display, without restarting
@@ -48,12 +44,12 @@ export async function waitForDisplay(read, pause, active, now = Date.now) {
   return null;
 }
 
-export async function startAndroid(device, pause, active) {
-  let serial = await serialOf(device.avd);
+export async function startAndroid(device, pause, active, width) {
+  let serial = device.serial;
   const size = await waitForDisplay(async () => {
-    serial ??= await serialOf(device.avd);
+    serial ??= await tools("serial", device.avd);
     if (!serial) return "";
-    const result = await adb(serial, ["shell", "wm", "size"]);
+    const result = await adb(device.adb, serial, ["shell", "wm", "size"]);
     if (result.code !== 0) {
       serial = null;
       return "";
@@ -62,37 +58,12 @@ export async function startAndroid(device, pause, active) {
   }, pause, active);
   if (!size) return null;
   const [port] = await Promise.all([
-    startStream(serial),
-    adb(serial, ["shell", "settings", "put", "system", "accelerometer_rotation", "1"]),
+    tools("stream", serial, String(width)),
+    adb(device.adb, serial, ["shell", "settings", "put", "system", "accelerometer_rotation", "1"]),
   ]);
-  const input = new AdbInput(serial, size);
+  const input = new AdbInput(serial, size, device.adb);
   await Promise.all([input.orient(), input.connect(port)]);
   return { device, serial, size, input, host: "127.0.0.1", port, path: "/stream" };
-}
-
-// About the width the panel shows the screen at on a Retina display.
-const STREAM_WIDTH = 540;
-
-// Starts android-stream.mjs for the emulator unless one already serves it
-// (another view of the same emulator), and returns once it listens. One helper
-// per emulator, on a port from its console port: emulator-5554 -> 32554. It is
-// started through the login shell, whose PATH finds a working node.
-async function startStream(serial) {
-  const consolePort = serial.split("-")[1];
-  const port = String(27000 + Number(consolePort));
-  const script = [
-    'nc -z 127.0.0.1 "$3" && exit 0',
-    'if node --version >/dev/null 2>&1; then',
-    'nohup node "$1" "$2" "$3" "$4" >/dev/null 2>&1 &',
-    'else',
-    'nohup "${SHELL:-/bin/zsh}" -lic \'exec node "$@"\' node "$1" "$2" "$3" "$4" >/dev/null 2>&1 &',
-    'fi',
-    'for i in $(seq 100); do sleep 0.05; nc -z 127.0.0.1 "$3" && exit 0; done',
-    'exit 1',
-  ].join("\n");
-  const r = await exec("sh", ["-c", script, "sh", `${appHome()}/mods/herdr-simulator/android-stream.mjs`, consolePort, port, String(STREAM_WIDTH)]);
-  if (r.code !== 0) throw new Error("the emulator's screen stream didn't start");
-  return Number(port);
 }
 
 // Native (portrait panel) point -> the display's own coordinates at rotation r, which
@@ -106,7 +77,8 @@ function fromDisplay([x, y], r, W, H) {
 
 // The same surface as serve-sim's Input, over `adb shell input`. Points are 0..1.
 export class AdbInput {
-  constructor(serial, size) {
+  constructor(serial, size, bin) {
+    this.bin = bin;
     this.serial = serial;
     this.size = size;
     this.queue = Promise.resolve();
@@ -120,14 +92,14 @@ export class AdbInput {
 
   // The media volume, which the volume keys change: { level, max }, or null.
   async volume() {
-    const r = await adb(this.serial, ["shell", "cmd", "media_session", "volume", "--stream", "3", "--get"]);
+    const r = await adb(this.bin, this.serial, ["shell", "cmd", "media_session", "volume", "--stream", "3", "--get"]);
     const m = /volume is (\d+) in range \[\d+\.\.(\d+)\]/.exec(r.stdout);
     return m ? { level: Number(m[1]), max: Number(m[2]) } : null;
   }
 
   // Reads both rotations. Cheap (one dumpsys section), so it runs after every gesture.
   async orient() {
-    const r = await adb(this.serial, ["shell", "dumpsys window displays | grep -oE 'mCurrentRotation=ROTATION_[0-9]+|mProposedRotation=-?[0-9]+'"]);
+    const r = await adb(this.bin, this.serial, ["shell", "dumpsys window displays | grep -oE 'mCurrentRotation=ROTATION_[0-9]+|mProposedRotation=-?[0-9]+'"]);
     const display = /ROTATION_(\d+)/.exec(r.stdout);
     const proposed = /mProposedRotation=(-?\d+)/.exec(r.stdout);
     if (display) this.display = Number(display[1]) / 90;
@@ -148,7 +120,7 @@ export class AdbInput {
   }
 
   shell(args) {
-    return this.run(() => adb(this.serial, ["shell", ...args]));
+    return this.run(() => adb(this.bin, this.serial, ["shell", ...args]));
   }
 
   // Touch, keys and the wheel go to the frame helper, which hands them to the emulator
@@ -160,16 +132,16 @@ export class AdbInput {
     } catch {
       this.socket = null;
     }
-    this.sending = Promise.resolve();
+    this.outbox = new InputQueue(
+      async (event) => this.socket?.write(JSON.stringify(event) + "\n"),
+      () => { this.socket?.close(); this.socket = null; },
+    );
   }
 
   // Writes go out in order; a failed write drops to the adb path from then on.
   send(command) {
     if (!this.socket) return false;
-    const line = `${JSON.stringify(command)}\n`;
-    this.sending = this.sending.then(() => this.socket?.write(line)).catch(() => {
-      this.socket = null;
-    });
+    this.outbox.send(command, !!command.moving);
     return true;
   }
 
@@ -203,7 +175,7 @@ export class AdbInput {
       return this.run(() => {
         const at = this.move;
         this.move = null;
-        return at && adb(this.serial, ["shell", "input", "motionevent", "MOVE", ...this.px(at)]);
+        return at && adb(this.bin, this.serial, ["shell", "input", "motionevent", "MOVE", ...this.px(at)]);
       });
     }
     this.move = null;
@@ -251,8 +223,8 @@ export class AdbInput {
     return this.run(async () => {
       await this.orient();
       const steps = this.turned === 0 ? 1 : this.turned;
-      for (let i = 0; i < steps; i++) await adb(this.serial, ["emu", "rotate"]);
-      await adb(this.serial, ["shell", "settings put system accelerometer_rotation 1; sleep 0.8"]);
+      for (let i = 0; i < steps; i++) await adb(this.bin, this.serial, ["emu", "rotate"]);
+      await adb(this.bin, this.serial, ["shell", "settings put system accelerometer_rotation 1; sleep 0.8"]);
       await this.orient();
     });
   }

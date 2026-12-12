@@ -33,6 +33,9 @@ export function screenshot(message) {
   const rotation = format && fieldValue(format, 2);
   return {
     png: fieldValue(message, 4),
+    width: format && fieldValue(format, 3),
+    height: format && fieldValue(format, 4),
+    timestamp: fieldValue(message, 6),
     turned: rotation ? fieldValue(rotation, 1) ?? 0 : null,
   };
 }

@@ -1,3 +1,4 @@
+import { InputQueue } from "./input-queue.js";
 import { exec } from "herdr";
 import { WebSocket } from "websocket";
 
@@ -85,17 +86,17 @@ export class Input {
     this.base = base;
     this.socket = null;
     this.closed = false;
-    this.queue = Promise.resolve();
+    this.queue = new InputQueue(
+      ({ tag, body }) => this.write(tag == null ? null : frame(tag, body), true),
+      (e) => console.log(`serve-sim input: ${e.message ?? e}`),
+    );
     this.send(null);
   }
 
   // Writes go out one at a time, in order; a dropped socket reconnects once.
   // Input is fire-and-forget, so a failure is logged rather than thrown.
   send(tag, body) {
-    this.queue = this.queue
-      .then(() => this.write(tag == null ? null : frame(tag, body), true))
-      .catch((e) => console.log(`serve-sim input: ${e.message ?? e}`));
-    return this.queue;
+    return this.queue.send({ tag, body }, tag === TAG.touch && body?.type === "move");
   }
 
   async write(bytes, retry) {

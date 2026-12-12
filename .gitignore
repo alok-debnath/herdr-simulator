@@ -7,3 +7,4 @@ jsconfig.json
 gpui-kit.d.ts
 node_modules/
 .DS_Store
+mods/herdr-simulator-screen/.frames-*/

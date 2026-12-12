@@ -4,7 +4,7 @@ Herdr's main window with a live phone in it: a **Simulator** button after Files
 and Changes opens the picked iOS simulator or Android emulator in the
 right-hand panel, where the person taps, swipes and types on it while their
 code and tests run beside it. The same view opens as a pane in any layout.
-Android works on Linux and macOS; iOS needs macOS.
+Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
 
 ![Herdr Simulator](preview.png)
 
@@ -39,13 +39,14 @@ Android works on Linux and macOS; iOS needs macOS.
   - **The phone**, centered in the rest: a `#1c1c1e` bezel with a 1px
     `#3a3a3c` border and 5px padding around the screen. The screen keeps the
     frame's aspect ratio, fills the height or width it can, and has corners
-    of 13% of its **shorter** side (bezel corners 5px more), so landscape
+    of 5.5% on Android or 13% on iOS of its shorter side (bezel corners 5px more), so landscape
     keeps a phone's corners.
-- **Instead of the screen**, a black rounded rectangle with one 12px `dim`
-  line while there's no picture: `Connecting to iPhone 17…`, `Booting Pixel 6…`,
-  `Stopping Pixel 6…`, `iPhone 17 is shut down. Pick it again to boot it.`,
-  `Pick a device above`, `Repairing input on iPhone 17. SpringBoard restarts
-  and apps close.`, or an error's message.
+- **Startup** shows a device icon and steady loading message. The Android
+  helper waits up to 45 seconds for physical display dimensions before
+  offering Retry. An offline device has a Start button.
+- **Display settings** in the picker show the frame format, size when known,
+  submission rate, and recent frame age when the emulator supplies a timestamp.
+  Click Display to toggle compatibility mode. Android has Reconnect display.
 - **The device menu** drops from the row over the view (8px radius,
   `popover` background, `border` border, medium shadow): an 11px `dim` heading
   per platform, Android first, then iOS (macOS only); per device a 15px
@@ -121,9 +122,8 @@ Android works on Linux and macOS; iOS needs macOS.
     `/helper/<udid>/stream.mjpeg` over `net.connect`; input over its `/ws`
     socket as `[tag][JSON]` (0x03 touch, 0x04 button, 0x06 key, 0x0b scroll,
     0x0c software keyboard), HID volume, and `/config` for rotation.
-  - **Android SDK**: `sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"`, else
-    `~/Android/Sdk` if it exists, else `~/Library/Android/sdk`. Herdr started
-    from a desktop launcher often has no `ANDROID_HOME`.
+  - **SDK and helper startup** use `device-tools.mjs` with Node. Launch platform binaries by absolute path with argument arrays, including `adb.exe` and `emulator.exe` on Windows. The launcher uses Node TCP connections to check helper readiness.
+  - **iOS low latency** uses `ios-stream.mjs` to parse serve-sim’s local MJPEG stream and publish slots for the current view. The WebSocket input channel stays direct. On relay failure the mod reconnects to the original MJPEG endpoint.
   - **Android input** goes through the frame helper, not `adb`: the mod opens
     a second connection to the helper's port that starts with `INPUT\n` and
     writes one JSON line per event; the helper turns each into a gRPC call on
@@ -147,30 +147,23 @@ Android works on Linux and macOS; iOS needs macOS.
     If the input connection fails, input falls back
     to `adb shell input motionevent` / `keyevent` / `swipe` in display
     coordinates (also mapped through `mCurrentRotation`, read after each touch).
-  - **Android frames**: `android-stream.mjs` calls
-    `EmulatorController/streamScreenshot` on the emulator's gRPC port with
-    `node:http2` (ImageFormat PNG, width and height both `round(540 × 20 / 9)`
-    = 1200: a square box, so frames are 540×1200 in portrait and 1200×540 in
-    landscape; both must be set or the size is ignored), with the `Bearer`
-    token from the emulator's discovery `.ini`, looked for under
-    `~/Library/Caches/TemporaryItems/avd/running` (macOS),
-    `$XDG_RUNTIME_DIR/avd/running`, `/run/user/<uid>/avd/running` and
-    `<tmpdir>/android-<user>/avd/running` (Linux). A frame identical to the
-    last is dropped. It serves the PNGs as `multipart/x-mixed-replace` on
-    `27000 + console port` from a `node:net` server writing the response
-    itself (status line, headers, then one `--frame` part per write), and
-    replays the last frame to each new viewer. A busy socket keeps only
-    the newest pending frame. The mod starts it in `sh` only when
-    `nc -z` finds nothing on that port, then waits with `nc -z`.
+  - **Android frames** use `EmulatorController/streamScreenshot` on the port advertised by the emulator’s discovery file. The display helper listens on loopback at `27000 + console port`. Each view sends a desired short side at startup and when its size settles. Reconfigure capture for the largest active request. The helper stops capture immediately when the last viewer leaves.
+  - **Raw capture** uses a private file on Linux tmpfs with the emulator’s MMAP transport. A bounded pool takes snapshots and wraps RGBA in a top-down BITMAPV4 header. As with any live single-buffer transport, a read can overlap an emulator write. Use Compatibility if tearing is visible. Unsupported transports, mixed direct/slot viewers, and other operating systems use PNG capture.
   - **Views**: the panel is `props.frames` (`"panel"`); a pane claims the
     lowest free `pane-N` from a `Set` on `globalThis` (shared by every copy,
     empty when Herdr starts) and frees it in `close()`. Choices live in shared
     `herdr-simulator.devices` keyed by view, plus `herdr-simulator.device` for the last pick.
   - **Frames on screen**: use in-memory frames when Herdr provides `setImage`.
-    Otherwise write to the next of nine files in
-    `mods/herdr-simulator-screen/<view>-<n>.jpg` and moved to the top of a stack of
-    nine absolutely placed `image()`s 100 ms later (`RELOAD_MS`); at most one
-    write per 20 ms (`FRAME_MS`) on a due-time schedule.
+    On Android, request `/ram/<encoded app home>`. The helper
+    only offers shared slots to its own home. `ram-frames.mjs` holds 16 slots per emulator or iOS view
+    on private tmpfs or behind local hard links and publishes their slot, dimensions and
+    rotation over the multipart connection with a zero-length body. Keep the
+    latest three layers visible. Touch the link four slots behind the most
+    recent frame so the watcher has 12 frame intervals to retire its cache
+    entry before reuse. A 120 ms setup delay lets stale links expire.
+    Compatibility mode and other platforms receive image bytes. Write at
+    most once per 20 ms, cycling through nine files, and promote a frame
+    after 100 ms. Only stack slots that have already been written.
 - **`mods/herdr-simulator-screen`**: an empty mod (`main.js` renders a `div()`) whose
   folder holds the frames.
 - Herdr functions: `exec`, `net.connect`, `writeFile`, `appHome`, `shared` /
@@ -196,7 +189,7 @@ Android works on Linux and macOS; iOS needs macOS.
   grows by megabytes a second. `http://` paths don't load in `image()`.
 - **Gate frames on a schedule**, not "20 ms since the last write": frames
   arrive unevenly, and the gap rule drops two where it should drop one.
-- **Each view needs its own frame files**, or two views overwrite each other's
+- **Each compatibility view needs its own frame files**, or two views overwrite each other's
   frame on show. A mod pane can't learn its own pane id (its `props()` hold
   only what it was opened with, and `panes()` lists terminal panes only), and a
   fresh id per pane would leak decoded images, so panes reuse `pane-N` slots.
@@ -212,7 +205,7 @@ Android works on Linux and macOS; iOS needs macOS.
   `dumpsys audio` pins `STREAM_MUSIC` at 0; `cmd audio adj-unmute 3` clears
   it. The mod shows it as muted and doesn't change it.
 - **Herdr's `PATH` can find a broken `node`**: start serve-sim and the helper
-  through `$SHELL -lic` if the system Node fails its version check. Mods have no `setTimeout`; wait in `sh` instead.
+  through a login shell on Unix if Node cannot be launched. Use Herdr timers inside the mod.
 - **`serve-sim --list -q` ignores its UDID**: match the running stream's
   `device` yourself.
 - **Xcode 27**: without `SERVE_SIM_DISABLE_DEVICE_HUB_KEYBOARD=1` keys only
@@ -234,10 +227,10 @@ Android works on Linux and macOS; iOS needs macOS.
   the panel with the device streaming, and clicking again closes it.
 - On Linux, with Herdr started without `ANDROID_HOME`, the picker lists the
   Android emulators and a running one streams.
-- Every frame file is a valid PNG, and a still screen writes no new frames.
+- Every published Android slot contains a valid PNG or BMP. A still screen writes no new frames.
 - Dragging a list in the panel scrolls it on the device, smoothly (about 45
   distinct frames a second on Android), with no blank frames and no jumps back.
-- Rotate turns an Android emulator to landscape with 1200×540 frames and
+- Rotate turns an Android emulator to landscape with landscape frames and
   phone-shaped corners, and back to portrait on the next press; its icon
   follows. A tap on a landscape app and on the sideways home screen both
   open what's under the pointer.

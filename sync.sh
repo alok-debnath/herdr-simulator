@@ -14,7 +14,7 @@ cd "$(dirname "$0")"
 home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 mods="herdr-simulator herdr-simulator-screen tabs-herdr-simulator"
 layout="layouts/herdr-simulator.json"
-skip="--exclude gpui-kit.d.ts --exclude herdr.d.ts --exclude jsconfig.json --exclude *.jpg"
+skip="--exclude gpui-kit.d.ts --exclude herdr.d.ts --exclude jsconfig.json --exclude *.jpg --exclude .frames-*"
 
 direction=push
 dry=""

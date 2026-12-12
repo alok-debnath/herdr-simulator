@@ -15,6 +15,9 @@
 //   {"t":"key","e":0,"k":4}                e 0 = down, 1 = up; k a USB HID usage
 //   {"t":"scroll","x0":..,"y0":..,"x1":..,"y1":..,"w":1080,"h":2400}
 import { messages, screenshot, send } from "./frames.mjs";
+import { openCapture, requestFormat, varint } from "./capture.mjs";
+import { ramFrames } from "./ram-frames.mjs";
+import { fileURLToPath } from "node:url";
 import net from "node:net";
 import http2 from "node:http2";
 import { readFileSync, readdirSync } from "node:fs";
@@ -29,27 +32,60 @@ function discover() {
     `${homedir()}/Library/Caches/TemporaryItems/avd/running`,
     process.env.XDG_RUNTIME_DIR && `${process.env.XDG_RUNTIME_DIR}/avd/running`,
     `/run/user/${userInfo().uid}/avd/running`,
+    `${tmpdir()}/avd/running`,
+    process.env.LOCALAPPDATA && `${process.env.LOCALAPPDATA}/Temp/avd/running`,
     `${tmpdir()}/android-${userInfo().username}/avd/running`,
   ].filter(Boolean);
   const files = dirs.flatMap((dir) => {
     try { return readdirSync(dir).filter((f) => f.endsWith(".ini")).map((f) => `${dir}/${f}`); } catch { return []; }
   });
   for (const file of files) {
-    const ini = readFileSync(file, "utf8");
+    let ini;
+    try { ini = readFileSync(file, "utf8"); } catch { continue; }
     const get = (k) => new RegExp(`^${k}=(.*)$`, "m").exec(ini)?.[1];
     if (get("port.serial") === consolePort) return { port: get("grpc.port"), token: get("grpc.token") };
   }
   throw new Error(`no running emulator on console port ${consolePort}`);
 }
 
-const varint = (n) => {
-  const out = [];
-  for (; n > 127; n >>>= 7) out.push((n & 127) | 128);
-  out.push(n);
-  return out;
-};
-
+// Multiple Herdr homes may share the same emulator port. Only the home
+// containing this helper can load its local assets.
+const home = fileURLToPath(new URL("../../", import.meta.url)).slice(0, -1);
+const ramRequest = `GET /ram/${encodeURIComponent(home.replaceAll("\\", "/"))} `;
 const viewers = new Set();
+let ram = null;
+let attempted = false;
+function broadcast(frame, shared) {
+  for (const socket of viewers) if (socket.shared === shared) send(socket, frame);
+}
+function disableRam(error) {
+  console.warn("Using PNG stream:", error.message);
+  ram?.close();
+  ram = null;
+  for (const socket of viewers) {
+    if (!socket.shared) continue;
+    socket.shared = false;
+    if (last && !last.raw) send(socket, last);
+  }
+  if (viewers.size) configureCapture();
+}
+function subscribe(socket, shared) {
+  if (shared && !attempted) {
+    attempted = true;
+    try {
+      ram = ramFrames(consolePort, (frame) => broadcast(frame, true), disableRam);
+      if (ram && last) ram.offer(last);
+    } catch (error) { disableRam(error); }
+  }
+  socket.shared = shared && !!ram;
+  viewers.add(socket);
+  configureCapture();
+  const frame = socket.shared ? ram.last : last;
+  if (frame) send(socket, frame);
+}
+process.on("exit", () => { stream?.capture?.close(); ram?.close(); });
+process.once("SIGTERM", () => process.exit(0));
+process.once("SIGINT", () => process.exit(0));
 // The emulator only sends a frame when the screen changes, so a new viewer starts from the last one.
 let last = null;
 let idle = null;
@@ -58,32 +94,72 @@ const stopSoon = () => { idle ??= setTimeout(() => process.exit(0), IDLE_MS); };
 const { port, token } = discover();
 const grpc = http2.connect(`http://127.0.0.1:${port}`);
 grpc.on("error", () => process.exit(1));
-// ImageFormat { format: PNG, width, height }: the frame fits inside width x height. A square
-// box keeps the short side at `width` both ways up: 540x1200 in portrait, 1200x540 in landscape.
-const box = Math.round((Number(width) * 20) / 9);
-const format = [8, 0, 24, ...varint(box), 32, ...varint(box)];
-const call = grpc.request({
-  ":method": "POST",
-  ":path": "/android.emulation.control.EmulatorController/streamScreenshot",
-  "content-type": "application/grpc",
-  te: "trailers",
-  ...(token ? { authorization: `Bearer ${token}` } : {}),
-});
-// gRPC frames a message as [compressed flag][u32 length][bytes].
-const prefix = Buffer.alloc(5);
-prefix.writeUInt32BE(format.length, 1);
-call.end(Buffer.concat([prefix, Buffer.from(format)]));
-call.on("error", () => process.exit(1));
-call.on("close", () => process.exit(0));
+// One capture per emulator. Size for the largest active viewer and stop
+// capture entirely when the last viewer leaves, even during the idle grace.
+let stream;
+let rawUnavailable = false;
+function stopCapture() {
+  const old = stream;
+  stream = null;
+  last = null;
+  if (!old) return;
+  clearTimeout(old.timeout);
+  old.call.close();
+  old.capture?.close();
+}
 
-call.on("data", messages((message) => {
-  const { png, turned } = screenshot(message);
-  if (!png?.length || (last?.turned === turned && last.png.equals(png))) return;
-  const rotation = turned == null ? "" : `X-Rotation: ${turned}\r\n`;
-  const header = `--frame\r\nContent-Type: image/png\r\n${rotation}Content-Length: ${png.length}\r\n\r\n`;
-  last = { png, header, turned };
-  for (const socket of viewers) send(socket, last);
-}));
+function configureCapture() {
+  if (!viewers.size) return stopCapture();
+  const clients = [...viewers];
+  ram?.setRate(Math.max(...clients.map((s) => s.fps)));
+  const box = Math.round(Math.max(...clients.map((s) => s.width)) * 20 / 9);
+  const wantRaw = !rawUnavailable && clients.every((s) => s.shared);
+  if (stream?.box === box && !!stream.capture === wantRaw) return;
+  stopCapture();
+  let capture;
+  if (wantRaw) {
+    try { capture = openCapture(box); } catch {}
+    if (!capture) rawUnavailable = true;
+  }
+  const format = requestFormat(box, capture?.url);
+  const call = grpc.request({
+    ":method": "POST",
+    ":path": "/android.emulation.control.EmulatorController/streamScreenshot",
+    "content-type": "application/grpc",
+    te: "trailers",
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  });
+  stream = { call, box, capture };
+  function failed() {
+    if (stream?.call !== call) return;
+    if (!capture) return process.exit(1);
+    rawUnavailable = true;
+    configureCapture();
+  }
+  stream.timeout = setTimeout(failed, capture ? 2000 : 8000);
+  call.on("error", failed);
+  call.on("close", failed);
+  call.on("data", messages((message) => {
+    if (stream?.call !== call) return;
+    const info = screenshot(message);
+    const { width, height, turned, timestamp } = info;
+    if (capture && info.png?.length) return failed();
+    if (capture && (!width || !height)) return;
+    const png = capture ? capture.snapshot(width, height, last?.png, ram?.pending) : info.png;
+    if (!png?.length) return;
+    clearTimeout(stream.timeout);
+    if (last?.turned === turned && last.png.equals(png)) return;
+    const rotation = turned == null ? "" : `X-Rotation: ${turned}\r\n`;
+    const stats = timestamp ? `X-Capture: ${timestamp} png\r\n` : "";
+    const header = `--frame\r\nContent-Type: image/png\r\n${rotation}${stats}Content-Length: ${png.length}\r\n\r\n`;
+    last = { png, header, turned, width, height, timestamp, raw: !!capture };
+    ram?.offer(last);
+    if (!capture) broadcast(last, false);
+  }));
+  const prefix = Buffer.alloc(5);
+  prefix.writeUInt32BE(format.length, 1);
+  call.end(Buffer.concat([prefix, format]));
+}
 
 // One unary gRPC call to the emulator. Resolves when it answers; input never waits
 // on the answer's contents.
@@ -164,14 +240,25 @@ function command(c) {
 
 function takeInput(socket, rest) {
   let pending = rest;
+  let held = null;
+  const keys = new Set();
+  socket.on("close", () => {
+    if (held) command({ ...held, p: 0, moving: false });
+    for (const k of keys) command({ t: "key", k, e: 1 });
+  });
   const lines = (chunk) => {
     pending += chunk;
+    if (pending.length > 65536) return socket.destroy();
     let at;
     while ((at = pending.indexOf("\n")) !== -1) {
       const line = pending.slice(0, at);
       pending = pending.slice(at + 1);
       try {
-        if (line) command(JSON.parse(line));
+        if (!line) continue;
+        const event = JSON.parse(line);
+        if (event.t === "touch") held = event.p ? event : null;
+        if (event.t === "key") event.e ? keys.delete(event.k) : keys.add(event.k);
+        command(event);
       } catch {}
     }
   };
@@ -188,17 +275,48 @@ net.createServer((socket) => {
   socket.on("error", () => socket.destroy());
   // Answer once the request has arrived: an input connection names itself, anything
   // else is a viewer and gets the frames.
-  socket.once("data", (chunk) => {
-    const text = chunk.toString("utf8");
-    if (text.startsWith("INPUT\n")) return takeInput(socket, text.slice(6));
+  let initial = "";
+  socket.setEncoding("utf8");
+  socket.on("data", function identify(chunk) {
+    initial += chunk;
+    if (initial.length > 8192) return socket.destroy();
+    const input = initial.startsWith("INPUT\n");
+    if (!input && !initial.includes("\r\n\r\n")) return;
+    socket.off("data", identify);
+    if (input) return takeInput(socket, initial.slice(6));
+    const requested = Number(/X-Width: (\d+)/i.exec(initial)?.[1] || width);
+    socket.width = Math.max(240, Math.min(720, requested || 540));
+    socket.fps = 60;
+    let pending = "";
+    socket.on("data", (chunk) => {
+      pending += chunk;
+      if (pending.length > 1024) return socket.destroy();
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        const match = /^VIEW (\d{3}) (24|60)$/.exec(line);
+        if (!match) continue;
+        socket.width = Math.max(240, Math.min(720, Number(match[1])));
+        socket.fps = Number(match[2]);
+        configureCapture();
+      }
+    });
     socket.write(HEAD);
-    viewers.add(socket);
-    if (last) send(socket, last);
+    subscribe(socket, initial.startsWith(ramRequest));
     clearTimeout(idle);
     idle = null;
   });
   socket.on("close", () => {
-    viewers.delete(socket);
+    if (!viewers.delete(socket)) return;
+    if (ram && ![...viewers].some((viewer) => viewer.shared)) {
+      ram.close();
+      ram = null;
+      attempted = false;
+    }
+    configureCapture();
     if (!viewers.size) stopSoon();
   });
-}).listen(Number(listenPort), "127.0.0.1", stopSoon);
+}).listen(Number(listenPort), "127.0.0.1", function ready() {
+  process.send?.(this.address().port);
+  stopSoon();
+});
