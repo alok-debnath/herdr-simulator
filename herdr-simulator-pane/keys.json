@@ -1,0 +1,11 @@
+{
+  "global": {
+    "cmd-shift-s": {
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "herdr-simulator"
+      }
+    }
+  }
+}

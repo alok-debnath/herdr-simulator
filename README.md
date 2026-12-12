@@ -94,13 +94,16 @@ Closing the panel pauses its stream and leaves the device running. Android auto-
 
 Open the device picker during a session to see the image format, resolution when available, and frames submitted to Herdr per second. **Idle** means no new frames were submitted during the last sample. The Android millisecond figure measures frame age at submission. Final decoding, painting and monitor refresh happen afterward.
 
-- **Low latency** prepares the next image while Herdr displays the previous one. Android adapts capture resolution to the largest connected view. The helper targets up to 60 updates per second and limits updates to 24 when every Android viewer is unfocused. Actual rates depend on the device and desktop.
-- **RGBA** indicates shared-memory capture on Linux. Android falls back to **PNG** when shared memory is unavailable or a connected viewer requires the direct stream. iOS uses **MJPEG**.
-- **Compatibility** adds a 100 ms delay before showing each file so Herdr can refresh its image cache. Click **Display** to switch modes. Other views use the preference the next time they connect. Builds exposing `setImage` use that API directly and omit the switch.
+- **Low latency** prepares the next image while Herdr displays the previous one. It relies on how Herdr refreshes changed image files, which Herdr does not document. It therefore turns on by itself only on Herdr versions that passed the [display bench](#development) (0.1.21 so far); the picker then shows **Low latency · auto**. On other versions the view starts in **Compatibility · auto**. Click **Display** to try Low latency anyway. Clicking back to the automatic choice clears your preference, so a later update can change the default again.
+- **RGBA** indicates shared-memory capture on Linux. Android falls back to **PNG** when shared memory is unavailable or a connected viewer requires the direct stream. **PNG (fallback)** means Low latency was requested but the helper could not share frames; its reason is in `herdr-simulator-<port>.log` in your temp folder. iOS uses **MJPEG**.
+- **Compatibility** adds a 100 ms delay before showing each file so Herdr can refresh its image cache. Builds exposing `setImage` use that API directly and omit the switch.
+- **Hidden views pause.** When the panel closes, shows another tab or the window is hidden, an Android view keeps its connection and asks the helper to stop capturing. Showing it again resumes in about one frame, with the last picture still up instead of a reconnect.
+- Android adapts capture resolution to the largest connected view and targets up to 60 updates per second. When Herdr is unfocused it limits updates to 24; pressing or scrolling the screen restores 60 at once.
+- One helper per emulator serves every Herdr home on the machine (for example a second install or a test sandbox), each with its own frame slots. Two running instances of the same virtual device (`-read-only`) appear as separate devices, such as **Pixel 6 (5580)**.
 
 ### Measured touch response
 
-In an isolated Linux Herdr 0.1.21 window with a read-only Pixel 6 emulator, the median time from a synthetic mouse press to Android’s visible touch marker was **53.5 ms with shared RGBA** and **154 ms in Compatibility**. Each mode had eight presses. The test sampled window pixels and excluded physical monitor scanout. App transitions can take longer.
+In an isolated Linux Herdr 0.1.21 window with a read-only Pixel 6 emulator, the median time from a synthetic mouse press to Android’s visible touch marker was **53.5 ms with shared RGBA** and **154 ms in Compatibility**. Each mode had eight presses. The test sampled window pixels and excluded physical monitor scanout. Results vary with load: with a second emulator streaming at the same time, both the previous and current release measured 86 ms. App transitions can take longer.
 
 ## Troubleshooting
 
@@ -110,6 +113,8 @@ In an isolated Linux Herdr 0.1.21 window with a read-only Pixel 6 emulator, the 
 | Android is still starting | The mod waits up to 45 seconds for display dimensions. If **Retry now** appears, check the emulator with `adb devices` and retry. |
 | Android taps land in the wrong place | Choose **Reconnect display** to refresh the stream and touch coordinates while keeping apps open. |
 | Picture freezes, flickers or tears | Switch **Display** to **Compatibility** in the picker. |
+| The view reloads or shows **Starting…** unexpectedly | Each view records why it left the live picture in `data/herdr-simulator/events.log` inside Herdr's home: `tail ~/.config/herdr-app/data/herdr-simulator/events.log`. Include it when reporting a bug. |
+| Picker shows **PNG (fallback)** | Shared frames failed; see `herdr-simulator-<port>.log` in your temp folder (port is 27000 + the emulator's console port). |
 | iOS taps stop working | Choose **Repair input** on a running simulator. This restarts SpringBoard and closes open apps. |
 
 ## Local data
@@ -118,11 +123,13 @@ Screen and input traffic stays on the local machine. Android views share a helpe
 
 ## Development
 
-Run `node --test` with Node 24. Installer tests use temporary Herdr homes. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
+Run `node --test` with Node 24. Run `scripts/bench/run.sh` (Linux; needs weston, uv and node) after each Herdr update: it starts a throwaway headless Herdr, streams numbered frames through both display modes and checks every pixel for stale, backward or blank frames. Add a version to `TESTED_HERDR` in `mods/herdr-simulator/display-mode.js` only after it passes. Installer tests use temporary Herdr homes. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
 
 For a manual smoke test, switch modes, resize the panel, rotate during a drag, reconnect and close the last viewer. The bundled tab bar is based on Herdr 0.1.16 and may need updates when Herdr changes its tab bar.
 
 On Unix, `./sync.sh` mirrors the mods and layout into Herdr and runs its mod checker. `./sync.sh --pull` reverses the direction. Both use `rsync --delete` for mod folders, so preview with `--dry` before syncing. Generated declarations and runtime frames are excluded.
+
+`herdr-simulator-pane/` is the pane-only folder the Herdr gallery lists under Mods. It is generated from the root mods, `RECIPE.md` and `keys.json`; run `node scripts/gallery.mjs` after changing them. The tests fail while it is out of date.
 
 ## License
 

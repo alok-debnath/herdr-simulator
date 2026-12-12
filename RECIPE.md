@@ -1,23 +1,48 @@
 # Herdr Simulator
 
+<!-- layout-only -->
 Herdr's main window with a live phone in it: a **Simulator** button after Files
 and Changes opens the picked iOS simulator or Android emulator in the
 right-hand panel, where the person taps, swipes and types on it while their
 code and tests run beside it. The same view opens as a pane in any layout.
 Android targets Linux, macOS and Windows. The iOS simulator runs on macOS.
+On Linux, Android frames travel through shared memory: a click shows on
+screen in about 54 ms.
 
+<!-- /layout-only -->
+<!-- pane-only
+A live phone in a Herdr pane, in any layout. Open it beside your code and
+tests, then tap, swipe, scroll and type on the picked Android emulator or iOS
+simulator. Open a second pane to show another device. Android targets Linux,
+macOS and Windows. The iOS simulator runs on macOS. On Linux, Android frames
+travel through shared memory: a click shows on screen in about 54 ms.
+
+-->
 ![Herdr Simulator](preview.png)
 
+<!-- layout-only -->
 For installation, requirements and troubleshooting, see the [README](README.md). The CLI adds the [key bindings](keys.json) unless they conflict with existing ones or you pass `--no-shortcuts`.
+<!-- /layout-only -->
+<!-- pane-only
+This is the pane-only build of [Herdr Simulator](../README.md). The full
+project also ships a layout with a **Simulator** tab; see the
+[full recipe](../RECIPE.md). Merge [keys.json](keys.json) into yours for
+`cmd-shift-s`, asking before replacing a key already in use.
+-->
 
 ## What you see
 
+<!-- layout-only -->
 - **Everything of Herdr's `main` layout** (sidebar, tab bar, panes, status
   bar), with one more button in the tab bar: **Simulator**, a 14px
   `smartphone` icon and the label, after Files and Changes, styled like them
   (26px tall, 6px radius, `selected` background while its panel shows).
 - **The panel** (410px wide by default, 280 to 900px) shows the `herdr-simulator`
   view, top to bottom, with 8px padding and an 8px gap:
+<!-- /layout-only -->
+<!-- pane-only
+- **The view** fills its pane, top to bottom, with 8px padding and an 8px gap:
+-->
   - **One 32px row** holds Stop, the device selector and the device controls.
     The selector shows a 7px status dot, the device name and a dropdown icon.
     At 420px and wider it includes the OS. With no selection it reads `Devices`.
@@ -43,7 +68,10 @@ For installation, requirements and troubleshooting, see the [README](README.md).
   offering Retry. An offline device has a Start button.
 - **Display settings** in the picker show the frame format, size when known,
   submission rate, and recent frame age when the emulator supplies a timestamp.
-  Click Display to toggle compatibility mode. Android has Reconnect display.
+  `PNG (fallback)` marks a view that asked for shared frames and got bytes.
+  **Display** reads `Low latency` or `Compatibility`, with ` · auto` while no
+  choice is saved; clicking toggles it.
+  Android has Reconnect display.
 - **The device menu** drops from the row over the view (8px radius,
   `popover` background, `border` border, medium shadow): an 11px `dim` heading
   per platform, Android first, then iOS (macOS only); per device a 15px
@@ -57,6 +85,7 @@ For installation, requirements and troubleshooting, see the [README](README.md).
 
 ## How it behaves
 
+<!-- layout-only -->
 - **Simulator button / ⌘⇧S** (in the `herdr-simulator` layout): opens the panel on
   `herdr-simulator`, or closes it when it already shows it. Like Files and Changes, the
   panel's state is remembered per space.
@@ -65,6 +94,17 @@ For installation, requirements and troubleshooting, see the [README](README.md).
 - **While the panel is closed** or showing Files or Changes, its view stops
   streaming and reconnects when shown again. Panes cannot detect inactive
   tabs. All views pause when Herdr reports the whole window hidden.
+<!-- /layout-only -->
+<!-- pane-only
+- **⌘⇧S** (the `global` binding in `keys.json`; `cmd` is Super on Linux)
+  splits the focused pane with a `herdr-simulator` pane.
+- **Panes always stream** while open, since a pane can't tell whether its
+  tab shows. All views pause when Herdr reports the whole window hidden.
+-->
+- **A hidden Android view pauses**: it keeps its connection and sends
+  `VIEW <width> 0`; the helper stops capturing until the view sends a rate
+  again, so showing it resumes in about one frame with the last picture up.
+  iOS views close their stream while hidden.
 - **Picking a device** changes only that view. Each view (the panel, each
   pane) keeps its own choice in shared state; a view with none shows the
   device picked last anywhere at the moment it opened. A shut-down one boots:
@@ -95,6 +135,7 @@ For installation, requirements and troubleshooting, see the [README](README.md).
 
 ## Built from
 
+<!-- layout-only -->
 - **Layout** `layouts/herdr-simulator.json`: a clone of Herdr 0.1.16's `main`.
   `tabs` uses `tabs-herdr-simulator`; the `panel` column is 410px; the `panel-body`
   stack holds `files`, `changes` and a third block `{ "id": "herdr-simulator",
@@ -104,10 +145,19 @@ For installation, requirements and troubleshooting, see the [README](README.md).
   the Simulator `panelButton` after Changes, and a `togglePanel(id)` the
   buttons and a `nextCommand()` loop started in `init` share (so
   `"tabs-herdr-simulator.herdr-simulator"` in `keys.json` toggles it).
-- **`mods/herdr-simulator`** (`"focusable": true`): `main.js` (picker, session loop,
-  frame ring, input, render), `serve-sim.js` (iOS), `android.js` (Android input,
-  rotation, volume and helper start), `android-stream.mjs` (the Android frame
-  helper), `icons/`.
+<!-- /layout-only -->
+- **`mods/herdr-simulator`** (`"focusable": true`): `main.js` (the view: session
+  loop, frame display, input, render), `devices.js` (device list per
+  platform), `multipart.js` (frame stream parsing), `display-mode.js`,
+  `events.js` (the event log in `data/herdr-simulator/events.log`),
+  `serve-sim.js` (iOS), `android.js` (Android input, rotation, volume and
+  helper start), `android-stream.mjs` (the Android frame helper),
+  `device-tools.mjs` (SDK discovery and process launching), `icons/`.
+  - **Recovery**: an Android stream that ends for any reason marks the
+    session stale; the next pass reconnects through the helper launcher,
+    which restarts a helper that went away. The helper itself restarts a
+    screenshot stream the emulator ended, and exits only after 5 failures
+    in 10 s.
   - A session is `{ device, input, host, port, path }`: a multipart stream of
     frames on localhost plus an input object with `touch`, `key`, `button`,
     `hid`, `scroll`, `rotate` (and `softwareKeyboard` on iOS; `volume` and
@@ -144,7 +194,11 @@ For installation, requirements and troubleshooting, see the [README](README.md).
     If the input connection fails, input falls back
     to `adb shell input motionevent` / `keyevent` / `swipe` in display
     coordinates (also mapped through `mCurrentRotation`, read after each touch).
-  - **Android frames** use `EmulatorController/streamScreenshot` on the port advertised by the emulator’s discovery file. The display helper listens on loopback at `27000 + console port`. Each view sends a desired short side at startup and when its size settles. Reconfigure capture for the largest active request. The helper stops capture immediately when the last viewer leaves.
+  - **Display mode** (`display-mode.js`): Low latency starts by itself only
+    when `updates().app.version` is in `TESTED_HERDR`; a saved
+    `herdr-simulator.display` (`fast` or `compatible`) wins, and the older
+    boolean `herdr-simulator.compatibility` still counts.
+  - **Android frames** use `EmulatorController/streamScreenshot` on the port advertised by the emulator’s discovery file. The display helper listens on loopback at `27000 + console port`. Each view sends a desired short side at startup and when its size settles. Reconfigure capture for the largest active request. The helper stops capture immediately when the last viewer leaves, or when every viewer sent rate 0 (hidden). Each Herdr home that asks for `/ram/<home>` gets its own ring of slots in its own `mods/herdr-simulator-screen`, and only if that folder holds the screen mod's `mod.json`; other requests get image bytes. A second running instance of one AVD lists as its own device, id `avd:<name>@<serial>`.
   - **Raw capture** uses a private file on Linux tmpfs with the emulator’s MMAP transport. A bounded pool takes snapshots and wraps RGBA in a top-down BITMAPV4 header. As with any live single-buffer transport, a read can overlap an emulator write. Use Compatibility if tearing is visible. Unsupported transports, mixed direct/slot viewers, and other operating systems use PNG capture.
   - **Views**: the panel is `props.frames` (`"panel"`); a pane claims the
     lowest free `pane-N` from a `Set` on `globalThis` (shared by every copy,
@@ -213,6 +267,13 @@ For installation, requirements and troubleshooting, see the [README](README.md).
   its block is in the layout, so the panel checks `layout()` (the `panel`
   column's `hidden`, `panel-body`'s `active`) and stops reading frames. The
   Android helper exits meanwhile, so reopening starts it again before reading.
+- **Low latency rests on undocumented behavior**: Herdr re-reads a changed
+  image after its file watcher batches the change (~80 ms), and the slot ring
+  times its link updates around that. A Herdr update can change it and make
+  the picture freeze or flicker. Run `scripts/bench/run.sh` on each new Herdr
+  before adding it to `TESTED_HERDR`.
+- **Two Herdr homes can share one emulator.** Both reuse the helper on its
+  port; a helper that only served its own home gave the other one PNG bytes.
 - **Emulator images must match the host's CPU** (`uname -m`); list the others,
   don't boot them.
 - `herdr-app shot` runs on Herdr's main thread (~40 ms each): sampling faster
@@ -220,8 +281,10 @@ For installation, requirements and troubleshooting, see the [README](README.md).
 
 ## Done when
 
+<!-- layout-only -->
 - The `herdr-simulator` layout shows a Simulator button after Changes; clicking it opens
   the panel with the device streaming, and clicking again closes it.
+<!-- /layout-only -->
 - On Linux, with Herdr started without `ANDROID_HOME`, the picker lists the
   Android emulators and a running one streams.
 - Every published Android slot contains a valid PNG or BMP. A still screen writes no new frames.
