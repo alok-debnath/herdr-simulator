@@ -17,11 +17,10 @@
 import { messages, screenshot, send } from "./frames.mjs";
 import { openCapture, requestFormat, varint } from "./capture.mjs";
 import { ramFrames } from "./ram-frames.mjs";
-import { fileURLToPath } from "node:url";
-import { resolve } from "node:path";
+import { isAbsolute, join } from "node:path";
 import net from "node:net";
 import http2 from "node:http2";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 
 const [, , consolePort, listenPort, width = "540"] = process.argv;
@@ -49,44 +48,70 @@ function discover() {
   throw new Error(`no running emulator on console port ${consolePort}`);
 }
 
-// Multiple Herdr homes may share the same emulator port. Only the home
-// containing this helper can load its local assets.
-// Node resolves symlinks in import.meta.url. Herdr may use the original
-// spelling (for example /var on macOS, which resolves to /private/var).
-const homes = [fileURLToPath(new URL("../../", import.meta.url)), resolve(process.argv[1], "../../..")];
-const ramRequests = homes.map((home) => `GET /ram/${encodeURIComponent(resolve(home).replaceAll("\\", "/"))} `);
+// Every Herdr home on this machine can view the same emulator through this
+// one helper (two Herdr installs, a test sandbox): each home gets its own ring
+// of frame slots, linked into its own screen mod folder. A view names its home
+// in the request; only a folder that already holds the screen mod's mod.json
+// receives links.
 const viewers = new Set();
-let ram = null;
-let attempted = false;
-function broadcast(frame, shared) {
-  for (const socket of viewers) if (socket.shared === shared) send(socket, frame);
+const rings = new Map();
+function screenFolder(request) {
+  const match = /^GET \/ram\/([^ ?]+) /.exec(request);
+  if (!match) return null;
+  let home;
+  try { home = decodeURIComponent(match[1]); } catch { return null; }
+  if (!isAbsolute(home)) return null;
+  const folder = join(home, "mods", "herdr-simulator-screen");
+  if (!existsSync(join(folder, "mod.json"))) return null;
+  try { return { key: realpathSync(folder), folder }; } catch { return null; }
 }
-function disableRam(error) {
+function broadcast(frame, ring) {
+  for (const socket of viewers) if (socket.ring === ring) send(socket, frame);
+}
+function disableRam(ring, error) {
   console.warn("Using PNG stream:", error.message);
-  ram?.close();
-  ram = null;
+  ring.ram?.close();
+  ring.ram = null;
+  // Try shared frames again for the next view from this home.
+  setTimeout(() => { if (!ring.ram) ring.attempted = false; }, 5000).unref();
   for (const socket of viewers) {
-    if (!socket.shared) continue;
-    socket.shared = false;
+    if (socket.ring !== ring) continue;
+    socket.ring = null;
     if (last && !last.raw) send(socket, last);
   }
   if (viewers.size) configureCapture();
 }
-function subscribe(socket, shared) {
-  if (shared && !attempted) {
-    attempted = true;
-    try {
-      ram = ramFrames(consolePort, (frame) => broadcast(frame, true), disableRam);
-      if (ram && last) ram.offer(last);
-    } catch (error) { disableRam(error); }
+function subscribe(socket, screen) {
+  let ring = null;
+  if (screen) {
+    ring = rings.get(screen.key);
+    if (!ring) rings.set(screen.key, ring = { key: screen.key, ram: null, attempted: false });
+    if (!ring.attempted) {
+      ring.attempted = true;
+      try {
+        const own = ring;
+        ring.ram = ramFrames(consolePort, (frame) => broadcast(frame, own), (error) => disableRam(own, error), screen.folder);
+        if (ring.ram && last) ring.ram.offer(last);
+      } catch (error) { disableRam(ring, error); }
+    }
+    if (!ring.ram) ring = null;
   }
-  socket.shared = shared && !!ram;
+  socket.ring = ring;
   viewers.add(socket);
   configureCapture();
-  const frame = socket.shared ? ram.last : last;
+  const frame = ring ? ring.ram.last : last;
   if (frame) send(socket, frame);
 }
-process.on("exit", () => { stream?.capture?.close(); ram?.close(); });
+function release(socket) {
+  const ring = socket.ring;
+  if (!ring || [...viewers].some((viewer) => viewer.ring === ring)) return;
+  ring.ram?.close();
+  rings.delete(ring.key);
+}
+process.on("exit", () => {
+  stream?.capture?.close();
+  for (const ring of rings.values()) ring.ram?.close();
+});
 process.once("SIGTERM", () => process.exit(0));
 process.once("SIGINT", () => process.exit(0));
 // The emulator only sends a frame when the screen changes, so a new viewer starts from the last one.
@@ -101,6 +126,17 @@ grpc.on("error", () => process.exit(1));
 // capture entirely when the last viewer leaves, even during the idle grace.
 let stream;
 let rawUnavailable = false;
+// Times the capture failed recently. The emulator can end a screenshot stream
+// on its own; restarting it keeps every view connected. Repeated failures mean
+// the emulator is gone, and the helper exits.
+const failures = [];
+// HERDR_SIMULATOR_DEBUG=1 prints raw capture health once a second.
+if (process.env.HERDR_SIMULATOR_DEBUG) {
+  setInterval(() => {
+    const stats = stream?.capture?.stats;
+    if (stats) console.error(JSON.stringify({ box: stream.box, ...stats }));
+  }, 1000).unref();
+}
 function stopCapture() {
   const old = stream;
   stream = null;
@@ -112,11 +148,16 @@ function stopCapture() {
 }
 
 function configureCapture() {
-  if (!viewers.size) return stopCapture();
-  const clients = [...viewers];
-  ram?.setRate(Math.max(...clients.map((s) => s.fps)));
+  // A view that is hidden asks for 0 fps: it keeps its connection, and with
+  // it the frame slots and the last picture, but costs no capture.
+  const clients = [...viewers].filter((socket) => socket.fps > 0);
+  if (!clients.length) return stopCapture();
+  for (const ring of rings.values()) {
+    const fps = clients.filter((socket) => socket.ring === ring).map((socket) => socket.fps);
+    if (fps.length) ring.ram?.setRate(Math.max(...fps));
+  }
   const box = Math.round(Math.max(...clients.map((s) => s.width)) * 20 / 9);
-  const wantRaw = !rawUnavailable && clients.every((s) => s.shared);
+  const wantRaw = !rawUnavailable && clients.every((s) => s.ring);
   if (stream?.box === box && !!stream.capture === wantRaw) return;
   stopCapture();
   let capture;
@@ -135,9 +176,14 @@ function configureCapture() {
   stream = { call, box, capture };
   function failed() {
     if (stream?.call !== call) return;
-    if (!capture) return process.exit(1);
-    rawUnavailable = true;
-    configureCapture();
+    if (capture) rawUnavailable = true;
+    const now = Date.now();
+    failures.push(now);
+    while (failures[0] < now - 10000) failures.shift();
+    if (failures.length > 4) process.exit(1);
+    console.warn(`Capture ${capture ? "raw" : "png"} stream ended; restarting`);
+    stopCapture();
+    setTimeout(configureCapture, 250 * failures.length);
   }
   stream.timeout = setTimeout(failed, capture ? 2000 : 8000);
   call.on("error", failed);
@@ -148,7 +194,7 @@ function configureCapture() {
     const { width, height, turned, timestamp } = info;
     if (capture && info.png?.length) return failed();
     if (capture && (!width || !height)) return;
-    const png = capture ? capture.snapshot(width, height, last?.png, ram?.pending) : info.png;
+    const png = capture ? capture.snapshot(width, height, last?.png, ...[...rings.values()].map((ring) => ring.ram?.pending)) : info.png;
     if (!png?.length) return;
     clearTimeout(stream.timeout);
     if (last?.turned === turned && last.png.equals(png)) return;
@@ -156,8 +202,8 @@ function configureCapture() {
     const stats = timestamp ? `X-Capture: ${timestamp} png\r\n` : "";
     const header = `--frame\r\nContent-Type: image/png\r\n${rotation}${stats}Content-Length: ${png.length}\r\n\r\n`;
     last = { png, header, turned, width, height, timestamp, raw: !!capture };
-    ram?.offer(last);
-    if (!capture) broadcast(last, false);
+    for (const ring of rings.values()) ring.ram?.offer(last);
+    if (!capture) broadcast(last, null);
   }));
   const prefix = Buffer.alloc(5);
   prefix.writeUInt32BE(format.length, 1);
@@ -297,7 +343,7 @@ net.createServer((socket) => {
       const lines = pending.split("\n");
       pending = lines.pop();
       for (const line of lines) {
-        const match = /^VIEW (\d{3}) (24|60)$/.exec(line);
+        const match = /^VIEW (\d{3}) (0|24|60)$/.exec(line);
         if (!match) continue;
         socket.width = Math.max(240, Math.min(720, Number(match[1])));
         socket.fps = Number(match[2]);
@@ -305,17 +351,13 @@ net.createServer((socket) => {
       }
     });
     socket.write(HEAD);
-    subscribe(socket, ramRequests.some((request) => initial.startsWith(request)));
+    subscribe(socket, screenFolder(initial));
     clearTimeout(idle);
     idle = null;
   });
   socket.on("close", () => {
     if (!viewers.delete(socket)) return;
-    if (ram && ![...viewers].some((viewer) => viewer.shared)) {
-      ram.close();
-      ram = null;
-      attempted = false;
-    }
+    release(socket);
     configureCapture();
     if (!viewers.size) stopSoon();
   });

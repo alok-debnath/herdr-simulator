@@ -72,18 +72,34 @@ export function openCapture(box) {
     ftruncateSync(fd, box * box * 4);
     // Last, pending and next must never alias. Reuse storage on steady frames.
     const pool = [];
+    let scratch = Buffer.alloc(0);
+    const stats = { torn: 0, dropped: 0 };
     return {
       url: pathToFileURL(path).href,
+      stats,
       close,
-      snapshot(width, height, last, pending) {
+      snapshot(width, height, ...busy) {
         if (!(width > 0 && height > 0 && width <= box && height <= box)) return null;
         const size = width * height * 4;
-        let index = pool.findIndex((b) => b.buffer !== last?.buffer && b.buffer !== pending?.buffer);
+        // Never overwrite a frame still waiting to be written or on show.
+        let index = pool.findIndex((b) => !busy.some((frame) => frame?.buffer === b.buffer));
         if (index < 0) index = pool.length;
         if (!pool[index] || pool[index].length < HEADER + size) pool[index] = Buffer.allocUnsafeSlow(HEADER + size);
         const target = pool[index];
+        if (scratch.length < size) scratch = Buffer.allocUnsafeSlow(size);
+        // The emulator rewrites this one buffer in place for the next frame,
+        // so a read can mix two frames (a torn picture). Read twice and keep
+        // the copy only when both agree; a write in progress means another
+        // frame message follows, so dropping this one loses nothing.
         if (readSync(fd, target, HEADER, size, 0) !== size) return null;
-        return bitmap(width, height, target);
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (readSync(fd, scratch, 0, size, 0) !== size) return null;
+          if (scratch.compare(target, HEADER, HEADER + size, 0, size) === 0) return bitmap(width, height, target);
+          scratch.copy(target, HEADER, 0, size);
+          stats.torn++;
+        }
+        stats.dropped++;
+        return null;
       },
     };
   } catch (error) {

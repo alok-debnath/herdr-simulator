@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { createServer } from "node:http2";
 import { createConnection } from "node:net";
 import { fork } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as pause } from "node:timers/promises";
@@ -19,10 +19,17 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
   const discovery = join(home, "avd", "running");
   mkdirSync(discovery, { recursive: true });
   mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, "mod.json"), "{}");
+  // A second Herdr home viewing the same emulator through the same helper.
+  const other = join(root, "other home");
+  const otherFolder = join(other, "mods", "herdr-simulator-screen");
+  mkdirSync(otherFolder, { recursive: true });
+  writeFileSync(join(otherFolder, "mod.json"), "{}");
   cpSync(new URL("../mods/herdr-simulator/", import.meta.url), mod, { recursive: true });
 
   const server = createServer();
   const calls = [];
+  let screenshots = null;
   const png = Buffer.alloc(24);
   png.writeUInt32BE(540, 16);
   png.writeUInt32BE(1200, 20);
@@ -36,6 +43,7 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
       calls.push([method, Buffer.concat(body)]);
       stream.respond({ ":status": 200, "content-type": "application/grpc" });
       if (method === "streamScreenshot") {
+        screenshots = stream;
         stream.write(Buffer.from([0, 0, 0, 0, img.length]));
         stream.write(img);
       } else stream.end();
@@ -78,10 +86,42 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
   }
   await until(() => seen.includes("X-Slot: 0 540 1200"));
   assert.match(seen, /X-Rotation: 3/);
+  const second = connect();
+  let secondSeen = "";
+  second.on("data", (data) => { secondSeen += data; });
+  second.write("GET /ram/" + encodeURIComponent(other.replaceAll("\\", "/")) + " HTTP/1.1\r\nX-Width: 432\r\n\r\n");
+  await until(() => secondSeen.includes("X-Slot: 0 540 1200"));
+  assert.deepEqual(readFileSync(join(otherFolder, "ram-7777-0.jpg")), png);
+  // A folder that is not a screen mod gets plain image bytes, no links.
+  const stranger = connect();
+  let strangerSeen = Buffer.alloc(0);
+  stranger.on("data", (data) => { strangerSeen = Buffer.concat([strangerSeen, data]); });
+  stranger.write("GET /ram/" + encodeURIComponent(root.replaceAll("\\", "/")) + " HTTP/1.1\r\n\r\n");
+  await until(() => strangerSeen.includes(png));
+  assert.ok(!strangerSeen.includes("X-Slot"));
+  second.destroy();
+  stranger.destroy();
   assert.deepEqual(readFileSync(join(folder, "ram-7777-0.jpg")), png);
   const before = calls.length;
   view.write("VIEW 528 60\n");
   await until(() => calls.length > before);
+  // Hidden: the view keeps its connection and slots while capture stops.
+  const opened = () => calls.filter(([method]) => method === "streamScreenshot").length;
+  const streams = opened();
+  view.write("VIEW 528 0\n");
+  await pause(150);
+  assert.equal(opened(), streams);
+  assert.ok(existsSync(join(folder, "ram-7777-0.jpg")), "slots survive a pause");
+  const shown = seen.length;
+  view.write("VIEW 528 60\n");
+  await until(() => opened() > streams && seen.length > shown);
+  // The emulator ends its screenshot stream: the helper restarts it and the
+  // view stays connected instead of reconnecting.
+  const restarts = opened();
+  const before2 = seen.length;
+  screenshots.end();
+  await until(() => opened() > restarts && seen.length > before2);
+  assert.ok(!view.destroyed && child.exitCode === null);
   const direct = connect();
   const data = [];
   direct.on("data", (bytes) => data.push(bytes));

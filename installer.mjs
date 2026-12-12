@@ -18,7 +18,7 @@ const keys = "keys.json";
 const layout = "layouts/herdr-simulator.json";
 const hash = (text) => text === null ? null : createHash("sha256").update(text).digest("hex");
 
-function sources(full) {
+export function sources(full) {
   const files = {};
   const mods = ["herdr-simulator-screen", "herdr-simulator"];
   if (full) mods.push("tabs-herdr-simulator");

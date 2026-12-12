@@ -1,8 +1,8 @@
 // Runs outside Herdr. Use executable paths and argv on all hosts, including
 // Windows, where sh, nc, sed, and nohup generally aren't available.
 import { execFile, spawn, fork } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { closeSync, existsSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, win32, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -42,33 +42,50 @@ async function running() {
   if (!existsSync(paths.adb)) return new Map();
   const connected = await output(paths.adb, "devices");
   const devices = [...connected.matchAll(/^(emulator-\d+)\s+device\b/gm)];
-  return new Map(await Promise.all(devices.map(async ([, serial]) => {
+  const named = await Promise.all(devices.map(async ([, serial]) => {
     const name = await output(paths.adb, "-s", serial, "emu", "avd", "name").catch(() => "");
     return [name.split(/\r?\n/)[0], serial];
-  })));
+  }));
+  // One AVD can run more than once (-read-only instances): keep every serial,
+  // lowest console port first.
+  const byName = new Map();
+  for (const [name, serial] of named.sort((a, b) => a[1].localeCompare(b[1], undefined, { numeric: true }))) {
+    byName.set(name, [...(byName.get(name) ?? []), serial]);
+  }
+  return byName;
 }
 
 async function list() {
   if (!existsSync(paths.emulator)) return [];
   const [names, online] = await Promise.all([output(paths.emulator, "-list-avds"), running()]);
   const arch = process.arch === "arm64" ? "arm" : "x86";
-  return names.split(/\r?\n/).map((n) => n.trim()).filter((n) => /^[\w.-]+$/.test(n)).map((avd) => {
+  return names.split(/\r?\n/).map((n) => n.trim()).filter((n) => /^[\w.-]+$/.test(n)).flatMap((avd) => {
     const dir = setting(join(paths.avds, avd + ".ini"), "path") || join(paths.avds, avd + ".avd");
     const file = join(dir, "config.ini");
     const abi = setting(file, "abi.type");
     const api = /android-(\d+)/.exec(setting(file, "image.sysdir.1"))?.[1];
-    return {
+    const [serial, ...more] = online.get(avd) ?? [];
+    const device = {
       platform: "android", id: "avd:" + avd, avd, name: avd.replaceAll("_", " "),
-      os: api ? "Android API " + api : "Android", booted: online.has(avd),
-      serial: online.get(avd), adb: paths.adb,
-      unusable: !online.has(avd) && abi && !abi.startsWith(arch) ? abi + " image, can't run on this machine" : null,
+      os: api ? "Android API " + api : "Android", booted: !!serial,
+      serial, adb: paths.adb,
+      unusable: !serial && abi && !abi.startsWith(arch) ? abi + " image, can't run on this machine" : null,
     };
+    // Further instances of the same AVD are separate devices, pinned to their serial.
+    return [device, ...more.map((extra) => ({
+      ...device, id: `avd:${avd}@${extra}`, name: `${device.name} (${extra.slice(9)})`, serial: extra, instance: true,
+    }))];
   });
 }
 
-function detach(bin, args) {
+// log: a file for the child's stderr, rewritten on each start, so a helper
+// that falls back or fails leaves a reason behind.
+function detach(bin, args, log) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { stdio: "ignore", windowsHide: true, detached: true });
+    let fd = "ignore";
+    try { if (log) fd = openSync(log, "w", 0o600); } catch {}
+    const child = spawn(bin, args, { stdio: ["ignore", "ignore", fd], windowsHide: true, detached: true });
+    if (typeof fd === "number") closeSync(fd);
     child.once("error", reject);
     child.once("spawn", () => { child.unref(); resolve(); });
   });
@@ -109,7 +126,7 @@ function startRelay(url, id) {
 async function main(action, name, width) {
   if (action === "ios-stream") return startRelay(name, width);
   if (action === "list") return list();
-  if (action === "serial") return (await running()).get(name) || null;
+  if (action === "serial") return (await running()).get(name)?.[0] || null;
   if (action === "boot") {
     if (!/^[\w.-]+$/.test(name)) throw new Error("Invalid emulator name");
     await detach(paths.emulator, ["-avd", name, "-no-window", "-no-audio"]);
@@ -120,7 +137,7 @@ async function main(action, name, width) {
   const port = 27000 + Number(consolePort);
   if (await listening(port)) return port;
   const script = fileURLToPath(new URL("android-stream.mjs", import.meta.url));
-  await detach(process.execPath, [script, consolePort, String(port), width]);
+  await detach(process.execPath, [script, consolePort, String(port), width], join(tmpdir(), `herdr-simulator-${port}.log`));
   for (let i = 0; i < 50; i++) {
     await sleep(i < 5 ? 20 : 100);
     if (await listening(port)) return port;

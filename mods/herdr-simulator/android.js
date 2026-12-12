@@ -8,7 +8,7 @@ const adb = (bin, serial, args) => exec(bin, ["-s", serial, ...args], { timeout:
 export const listEmulators = () => tools("list");
 export const bootAndroid = (device) => tools("boot", device.avd);
 export async function stopAndroid(device) {
-  const serial = await tools("serial", device.avd);
+  const serial = device.instance ? device.serial : await tools("serial", device.avd);
   if (serial) await adb(device.adb, serial, ["emu", "kill"]);
 }
 
@@ -47,7 +47,7 @@ export async function waitForDisplay(read, pause, active, now = Date.now) {
 export async function startAndroid(device, pause, active, width) {
   let serial = device.serial;
   const size = await waitForDisplay(async () => {
-    serial ??= await tools("serial", device.avd);
+    if (!serial && !device.instance) serial = await tools("serial", device.avd);
     if (!serial) return "";
     const result = await adb(device.adb, serial, ["shell", "wm", "size"]);
     if (result.code !== 0) {
