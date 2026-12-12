@@ -140,10 +140,11 @@ Android works on Linux and macOS; iOS needs macOS.
     behind another is replaced by the newer one. Points are in the **native
     portrait panel's** pixels: the emulator turns them for a rotated device,
     and Android handles apps drawn another way up. A frame point is turned
-    back to the panel by `turned` (`mProposedRotation`, how the emulator is
-    held, which is how the frames come), from one `dumpsys window displays |
-    grep` (~16 ms) read when the session starts, after a rotation and when
-    the frame's aspect flips. If the input connection fails, input falls back
+    back to the panel using the rotation carried by that screenshot
+    (`Image.format.rotation.rotation`, sent as `X-Rotation`). Apply the
+    rotation when the frame becomes visible. Older helpers without the
+    header use `mProposedRotation` from `dumpsys window displays`.
+    If the input connection fails, input falls back
     to `adb shell input motionevent` / `keyevent` / `swipe` in display
     coordinates (also mapped through `mCurrentRotation`, read after each touch).
   - **Android frames**: `android-stream.mjs` calls
@@ -158,16 +159,17 @@ Android works on Linux and macOS; iOS needs macOS.
     last is dropped. It serves the PNGs as `multipart/x-mixed-replace` on
     `27000 + console port` from a `node:net` server writing the response
     itself (status line, headers, then one `--frame` part per write), and
-    replays the last frame to each new viewer; a viewer whose socket still
-    has unsent bytes skips that frame. The mod starts it in `sh` only when
+    replays the last frame to each new viewer. A busy socket keeps only
+    the newest pending frame. The mod starts it in `sh` only when
     `nc -z` finds nothing on that port, then waits with `nc -z`.
   - **Views**: the panel is `props.frames` (`"panel"`); a pane claims the
     lowest free `pane-N` from a `Set` on `globalThis` (shared by every copy,
     empty when Herdr starts) and frees it in `close()`. Choices live in shared
     `herdr-simulator.devices` keyed by view, plus `herdr-simulator.device` for the last pick.
-  - **Frames on screen**: each frame is written to the next of 12 files in
+  - **Frames on screen**: use in-memory frames when Herdr provides `setImage`.
+    Otherwise write to the next of nine files in
     `mods/herdr-simulator-screen/<view>-<n>.jpg` and moved to the top of a stack of
-    12 absolutely placed `image()`s 120 ms later (`RELOAD_MS`); at most one
+    nine absolutely placed `image()`s 100 ms later (`RELOAD_MS`); at most one
     write per 20 ms (`FRAME_MS`) on a due-time schedule.
 - **`mods/herdr-simulator-screen`**: an empty mod (`main.js` renders a `div()`) whose
   folder holds the frames.
@@ -188,7 +190,7 @@ Android works on Linux and macOS; iOS needs macOS.
 - **A changed image shows ~100 ms later, blank in between.** Rewriting one
   file flickers; hence the ring of files and the delayed reveal. Measured on
   Linux with Herdr 0.1.16: at 50 ms the view jumps back to older frames, at
-  100 ms and up it doesn't, so 120 ms. A ring must outlast `RELOAD_MS` plus
+  100 ms and up it stays stable. A ring must outlast `RELOAD_MS` plus
   one frame on show: `(RING - 1) * FRAME_MS` > `RELOAD_MS`.
 - **Don't use a new path per frame**: Herdr's image cache never evicts, so it
   grows by megabytes a second. `http://` paths don't load in `image()`.
@@ -210,7 +212,7 @@ Android works on Linux and macOS; iOS needs macOS.
   `dumpsys audio` pins `STREAM_MUSIC` at 0; `cmd audio adj-unmute 3` clears
   it. The mod shows it as muted and doesn't change it.
 - **Herdr's `PATH` can find a broken `node`**: start serve-sim and the helper
-  through `$SHELL -lic`. Mods have no `setTimeout`; wait in `sh` instead.
+  through `$SHELL -lic` if the system Node fails its version check. Mods have no `setTimeout`; wait in `sh` instead.
 - **`serve-sim --list -q` ignores its UDID**: match the running stream's
   `device` yourself.
 - **Xcode 27**: without `SERVE_SIM_DISABLE_DEVICE_HUB_KEYBOARD=1` keys only

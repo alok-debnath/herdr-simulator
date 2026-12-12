@@ -1,6 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { exec, theme, appHome, shared, setShared, nextCommand, props, layout, window } from "herdr";
+import * as host from "herdr";
 import net from "net";
 import { writeFile } from "fs/promises";
 import { serveSim, startHelper, keyUsages, touchEdge } from "./serve-sim.js";
@@ -9,17 +10,17 @@ import { SDK, startAndroid, serialOf } from "./android.js";
 // Frames (serve-sim's MJPEG on iOS, android-stream.mjs's PNGs on Android) go to another mod's folder. Herdr refreshes
 // images under mods/ when they change, but a write inside this mod's own
 // folder would reload this mod. A changed image keeps its old picture for
-// ~175 ms, then reloads, blank meanwhile. So frames rotate through a ring of
+// ~100 ms, then reloads, blank meanwhile. So frames rotate through a ring of
 // files stacked under the one on show, and each moves to the top once it has
 // reloaded; restacking images costs nothing.
 // Each view (the panel, each pane) needs its own files, or one overwrites the
 // frame another has on show. A layout block names its view in props; a pane
 // can't learn its own id, so it takes the lowest free pane-N. Slots are reused
 // rather than made unique because Herdr never evicts an image path it loaded.
-const RING = 12;
+const RING = 9;
 const frameFiles = (set) => Array.from({ length: RING }, (_, i) => `mods/herdr-simulator-screen/${set}-${i}.jpg`);
-const RELOAD_MS = 120;
-// ~30 fps, as smooth as a swipe needs; each file in the ring holds a decoded
+const RELOAD_MS = 100;
+// Up to 50 fps, as smooth as a swipe needs; each file in the ring holds a decoded
 // full-size frame (~12 MB). Writes catch up by at most one FRAME_MS, so a file
 // is rewritten (RING - 1) * FRAME_MS after its last write at the soonest, well
 // after it stopped being on show.
@@ -32,6 +33,10 @@ const LAST_PICKED = "herdr-simulator.device";
 // Slots taken by open panes. globalThis is shared by every copy and starts
 // empty when Herdr does.
 const panes = (globalThis.__herdrSimulatorPanes ??= new Set());
+// Herdr builds with setImage (herdrdev/herdr-app#1323) take a frame's bytes straight
+// from memory: no file, no watcher delay, no ring. Older builds use the file ring.
+const setImage = typeof host.setImage === "function" ? host.setImage : null;
+const livePath = (view) => `mods/herdr-simulator/live-${view}`;
 
 function findNode(node, id) {
   if (node?.id === id) return node;
@@ -64,6 +69,7 @@ const LINE = 20;
 const CONSUMER = 12;
 
 const BUTTONS = [
+  { id: "back", icon: "back", tip: "Back", press: (input) => input.button("back"), only: "android" },
   { id: "home", icon: "house", tip: "Home", press: (input) => input.button("home") },
   { id: "lock", icon: "lock", tip: "Lock", press: (input) => input.button("lock") },
   // One button for both volume keys: click or scroll up raises, right-click or scroll down lowers.
@@ -80,7 +86,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 function fraction(e) {
   const p = e.local_position;
   const b = e.bounds;
-  return p && b ? { x: clamp(p.x / b.width, 0, 1), y: clamp(p.y / b.height, 0, 1) } : null;
+  return p && b?.width > 0 && b.height > 0 ? { x: clamp(p.x / b.width, 0, 1), y: clamp(p.y / b.height, 0, 1) } : null;
 }
 
 // com.apple.CoreSimulator.SimRuntime.iOS-27-2 -> "iOS 27.2"
@@ -202,7 +208,10 @@ export default class Simulator extends View {
     // { level, max } of the device's media volume, when it can be read (Android).
     this.volume = null;
     cx.spawn((cx) => this.run(cx));
-    // The volume can change on the device itself too.
+    // A static screen may never unblock socket.read when the panel hides.
+    cx.timer.every(250, () => {
+      if (this.socket && this.hidden()) this.socket.close();
+    });
     cx.timer.every(5000, (cx) => { if (this.phase.kind === "live") this.readVolume(cx); });
     cx.spawn(async (cx) => {
       for (;;) {
@@ -214,13 +223,16 @@ export default class Simulator extends View {
 
   async close() {
     this.closed = true;
+    this.wake?.();
     panes.delete(this.view);
+    if (setImage) await setImage(livePath(this.view), null).catch(() => {});
     this.socket?.close();
     await this.release();
   }
 
   async release(kill = false) {
     const session = this.session;
+    this.lift(null);
     this.session = null;
     session?.input.close();
     if (session?.device.platform === "ios" && (session.owned || kill)) await serveSim(["--kill", session.device.id]);
@@ -246,6 +258,7 @@ export default class Simulator extends View {
     setShared(CHOICES, { ...shared(CHOICES), [this.view]: device.id });
     setShared(LAST_PICKED, device.id);
     this.socket?.close();
+    this.wake?.();
     if (!device.booted && !this.booting.has(device.id)) {
       this.booting.add(device.id);
       cx.notify();
@@ -258,6 +271,7 @@ export default class Simulator extends View {
   async stop(device, cx) {
     if (this.stopping.has(device.id)) return;
     this.stopping.add(device.id);
+    this.wake?.();
     this.socket?.close();
     this.set({ kind: "stopping", device }, cx);
     try {
@@ -279,10 +293,41 @@ export default class Simulator extends View {
   // while the panel is closed or on Files or Changes; it stops streaming then.
   // A pane can't tell whether its tab shows, so panes always stream.
   hidden() {
+    if (window()?.visible === false) return true;
     if (this.view !== "panel") return false;
     const root = layout();
     const panel = findNode(root, "panel");
     return !panel || panel.hidden || findNode(root, "panel-body")?.active !== "herdr-simulator";
+  }
+
+  wait(cx, ms) {
+    return new Promise((resolve) => {
+      const wake = () => {
+        if (this.wake === wake) this.wake = null;
+        resolve();
+      };
+      this.wake = wake;
+      cx.timer.after(ms, wake);
+    });
+  }
+
+  async connect(device, cx) {
+    const platform = platformOf(device);
+    const android = device.platform === "android";
+    const active = () => !this.closed && !this.hidden() && !this.stopping.has(device.id)
+      && this.target()?.id === device.id;
+    // Automatic retries leave the recovery action in place until a frame arrives.
+    if (this.phase.kind !== "error" || this.phase.device?.id !== device.id) {
+      this.set({ kind: "starting", device }, cx);
+    }
+    const session = android
+      ? await platform.start(device, (ms) => this.wait(cx, ms), active)
+      : await platform.start(device);
+    if (android && session && !active()) {
+      session.input.close();
+      return null;
+    }
+    return session;
   }
 
   async run(cx) {
@@ -292,27 +337,27 @@ export default class Simulator extends View {
         if (this.hidden()) {
           this.socket?.close();
           this.paused = true;
-          await sleep(cx, 500);
+          await this.wait(cx, 200);
           continue;
         }
         this.devices = await listDevices();
         device = this.target();
         if (!device) {
           this.set({ kind: "no-device" }, cx);
-          await sleep(cx, 2000);
+          await this.wait(cx, 2000);
           continue;
         }
         if (this.stopping.has(device.id)) {
           if (device.booted) {
             this.set({ kind: "stopping", device }, cx);
-            await sleep(cx, 500);
+            await this.wait(cx, 200);
             continue;
           }
           this.stopping.delete(device.id);
         }
         if (!device.booted) {
           this.set({ kind: this.booting.has(device.id) ? "booting" : "shutdown", device }, cx);
-          await sleep(cx, 1000);
+          await this.wait(cx, 500);
           continue;
         }
         this.booting.delete(device.id);
@@ -323,77 +368,112 @@ export default class Simulator extends View {
           // A running serve-sim keeps the input it opened before the repair.
           await this.release(true);
         }
-        const platform = platformOf(device);
-        if (this.session?.device.id !== device.id) {
+        if (this.session?.device.id !== device.id || (this.paused && device.platform === "android")) {
           await this.release();
-          this.set({ kind: "starting", device }, cx);
-          this.session = await platform.start(device);
-        } else if (this.paused && device.platform === "android") {
-          // Its frame helper exits once nothing watches; starting again reuses it if it didn't.
-          this.session.input.close();
-          this.session = await platform.start(device);
+          this.session = await this.connect(device, cx);
+          if (!this.session) continue;
         }
+        if (this.closed) return this.release();
         this.paused = false;
         this.readVolume(cx);
         await this.stream(cx);
       } catch (e) {
         if (this.closed) return;
         await this.release();
+        if (device && (this.stopping.has(device.id) || this.target()?.id !== device.id)) continue;
         this.set({ kind: "error", device, message: String(e.message ?? e) }, cx);
-        await sleep(cx, 5000);
+        await this.wait(cx, 2000);
       }
     }
   }
 
   async stream(cx) {
-    const { device, host, port, path } = this.session;
+    const session = this.session;
+    const { device, host, port, path } = session;
     const socket = await net.connect(host, port);
     this.socket = socket;
-    await socket.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
     let buf = new Uint8Array(1 << 20);
     let len = 0;
-    // When the next frame is due: a schedule rather than a gap since the last
-    // write, or uneven arrivals skip two frames where one would do.
+    // Keep reading while the host writes or decodes. Only one pending
+    // frame survives, even if an animation outruns the renderer.
+    let latest = null;
+    let painting = null;
     let due = 0;
-    read: for (;;) {
-      // A read on a socket closed here (a pick, a repair) ends the stream like EOF.
-      const chunk = await socket.read(1 << 16).catch(() => null);
-      if (chunk == null || this.closed || this.repairing || this.stopping.has(device.id) || this.target()?.id !== device.id) break;
-      if (len + chunk.length > buf.length) {
-        const grown = new Uint8Array((len + chunk.length) * 2);
-        grown.set(buf.subarray(0, len));
-        buf = grown;
-      }
-      buf.set(chunk, len);
-      len += chunk.length;
-      for (;;) {
-        const head = headerEnd(buf, Math.min(len, 4096));
-        if (head < 0) break;
-        const length = /Content-Length: (\d+)/i.exec(String.fromCharCode(...buf.subarray(0, head)));
-        const start = head + 4;
-        const end = length ? start + Number(length[1]) : start;
-        if (len < end) break;
-        const now = Date.now();
-        if (length && now >= due) {
-          if (this.hidden()) break read;
-          due = Math.max(due, now - FRAME_MS) + FRAME_MS;
-          const frame = buf.slice(start, end);
-          const aspect = imageAspect(frame) ?? this.aspect;
-          // The frame turned: the device did, so read its rotations for touches again.
-          if ((aspect > 1) !== (this.aspect > 1)) this.session?.input.orient?.();
-          this.aspect = aspect;
+    let failure = null;
+    const active = () => !this.closed && !this.paused && this.socket === socket && this.session === session;
+    const show = (frame, slot, cx) => {
+      if (!active()) return;
+      const changed = (frame.aspect > 1) !== (this.aspect > 1);
+      if (changed || (frame.turned != null && session.input.turned !== frame.turned)) this.lift(null);
+      session.input.showFrame?.(frame.turned, changed);
+      this.aspect = frame.aspect;
+      if (slot != null) this.stack = [...this.stack.filter((i) => i !== slot), slot];
+      this.phase = { kind: "live", device };
+      cx.notify();
+    };
+    const paint = async () => {
+      while (latest && active()) {
+        if (!setImage && due > Date.now()) await sleep(cx, due - Date.now());
+        if (!active()) return;
+        const frame = latest;
+        latest = null;
+        if (setImage) {
+          if (await setImage(livePath(this.view), frame.bytes)) show(frame, null, cx);
+        } else {
+          due = Date.now() + FRAME_MS;
           const slot = this.next;
           this.next = (slot + 1) % RING;
-          await writeFile(`${appHome()}/${this.frames[slot]}`, frame);
-          if (this.phase.kind !== "live") this.phase = { kind: "live", device };
-          cx.timer.after(RELOAD_MS, (cx) => this.promote(slot, cx));
+          await writeFile(`${appHome()}/${this.frames[slot]}`, frame.bytes);
+          cx.timer.after(RELOAD_MS, (cx) => show(frame, slot, cx));
         }
-        buf.copyWithin(0, end, len);
-        len -= end;
       }
+    };
+    const schedule = () => {
+      painting = paint().catch((e) => {
+        failure = e;
+        socket.close();
+      }).finally(() => {
+        painting = null;
+        if (latest && !failure && active()) schedule();
+      });
+    };
+    try {
+      await socket.write(`GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n`);
+      for (;;) {
+        // A read on a socket closed here (a pick, a repair) ends the stream like EOF.
+        const chunk = await socket.read(1 << 19).catch(() => null);
+        if (chunk == null || this.closed || this.repairing || this.stopping.has(device.id) || this.target()?.id !== device.id) break;
+        if (len + chunk.length > buf.length) {
+          const grown = new Uint8Array((len + chunk.length) * 2);
+          grown.set(buf.subarray(0, len));
+          buf = grown;
+        }
+        buf.set(chunk, len);
+        len += chunk.length;
+        for (;;) {
+          const head = headerEnd(buf, Math.min(len, 4096));
+          if (head < 0) break;
+          const header = String.fromCharCode(...buf.subarray(0, head));
+          const length = /Content-Length: (\d+)/i.exec(header);
+          const start = head + 4;
+          const end = length ? start + Number(length[1]) : start;
+          if (len < end) break;
+          if (length) {
+            const bytes = buf.slice(start, end);
+            const rotation = /X-Rotation: ([0-3])/i.exec(header);
+            latest = { bytes, aspect: imageAspect(bytes) ?? this.aspect, turned: rotation ? Number(rotation[1]) : null };
+          }
+          buf.copyWithin(0, end, len);
+          len -= end;
+        }
+        if (latest && !painting) schedule();
+      }
+    } finally {
+      socket.close();
+      this.socket = null;
+      await painting;
     }
-    socket.close();
-    this.socket = null;
+    if (failure) throw failure;
   }
 
   async readVolume(cx) {
@@ -417,12 +497,6 @@ export default class Simulator extends View {
     return v ? `Volume ${v.level === 0 ? "muted" : `${v.level}/${v.max}`}: ${tip}` : `Volume: ${tip}`;
   }
 
-  promote(slot, cx) {
-    this.stack = [...this.stack.filter((i) => i !== slot), slot];
-    cx.notify();
-  }
-
-  // Ends the gesture where the pointer let go, or where it last was.
   lift(p) {
     const touch = this.touch;
     if (!touch) return;
@@ -431,6 +505,12 @@ export default class Simulator extends View {
   }
 
   keyDown(e, cx) {
+    if (this.picking && e.key === "escape") {
+      this.picking = false;
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
     const input = this.session?.input;
     const k = input && keyUsages(e);
     if (!k) return;
@@ -457,14 +537,37 @@ export default class Simulator extends View {
     const p = this.phase;
     switch (p.kind) {
       case "live": return null;
-      case "starting": return p.device ? `Connecting to ${p.device.name}…` : "Starting…";
+      case "starting":
+      case "booting": return p.device ? `Starting ${p.device.name}…` : "Starting simulator…";
       case "repairing": return `Repairing input on ${p.device.name}. SpringBoard restarts and apps close.`;
-      case "booting": return `Booting ${p.device.name}…`;
       case "stopping": return `Stopping ${p.device.name}…`;
-      case "shutdown": return `${p.device.name} is shut down. Pick it again to boot it.`;
-      case "no-device": return "Pick a device above";
+      case "shutdown": return `${p.device.name} is off.`;
+      case "no-device": return this.devices.length ? "Choose a simulator" : "No devices found";
       case "error": return p.message;
     }
+  }
+
+  placeholder(t, note, w, h, radius) {
+    const { kind, device } = this.phase;
+    const loading = kind === "starting" || kind === "booting";
+    const action = kind === "shutdown" ? "Start device" : kind === "error" ? "Retry now" :
+      kind === "no-device" ? "Choose device" : null;
+    return v_flex().w(w).h(h).rounded(radius).bg(t.surface).items_center().justify_center().gap(10).p(12)
+      .child(svg(`${ICONS}/${device ? platformOf(device).icon : "smartphone"}.svg`).size(24).text_color(t.muted))
+      .child(div().text_center().text_size(13).text_color(kind === "error" ? t.ansi1 : t.foreground).child(note))
+      .when(loading, (el) => el.child(div().text_size(11).text_color(t.muted).text_center()
+        .child("The screen will appear automatically.")))
+      .when(action, (el) => el.child(div().id("sim-action").rounded(7).px(12).py(7).bg(t.selected)
+        .text_size(12).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, cx) => {
+          if (kind === "shutdown") cx.spawn((cx) => this.pick(device, cx));
+          else if (kind === "error") {
+            this.set({ kind: "starting", device }, cx);
+            this.wake?.();
+          }
+          else this.picking = true;
+          cx.notify();
+        }).child(action)));
   }
 
   selector(t) {
@@ -478,9 +581,10 @@ export default class Simulator extends View {
         cx.notify();
         if (this.picking) cx.spawn(async (cx) => { this.devices = await listDevices(); cx.notify(); });
       })
-      .child(svg(`${ICONS}/circle-check.svg`).size(15).flex_none().text_color(status))
+      .tooltip(device ? `${device.name} · ${device.os} · ${this.phase.kind}` : "Select device")
+      .child(div().size(7).rounded(4).flex_none().bg(status))
       .child(div().flex_1().min_w(0).truncate().text_center().text_size(13).text_color(device ? t.foreground : t.muted)
-        .child(device ? `${device.name} • ${device.os.replace(/^Android /, "")}` : "Select device"))
+        .child(device ? (this.size.width < 420 ? device.name : `${device.name} · ${device.os}`) : "Devices"))
       .child(svg(`${ICONS}/chevrons-up-down.svg`).size(14).flex_none().text_color(t.dim));
   }
 
@@ -505,6 +609,20 @@ export default class Simulator extends View {
           .child(div().text_size(11).text_color(t.dim).child(d.unusable ? `${d.os} · ${d.unusable}` : d.os)))
         .when(d.id === target?.id, (el) => el.child(svg(`${ICONS}/check.svg`).size(14).mt(2).flex_none().text_color(t.foreground)))),
     ]);
+    if (target?.platform === "android" && this.phase.kind === "live") {
+      rows.push(div().h(1).mx(8).my(4).bg(t.border),
+        h_flex().id("reconnect").mx(4).px(8).py(8).gap(8).items_center().rounded(6).cursor_pointer()
+          .hover((el) => el.bg(t.hover)).tooltip("Refresh the display and touch coordinates without restarting Android")
+          .on_click((_e, cx) => {
+            this.picking = false;
+            this.lift(null);
+            this.paused = true;
+            this.set({ kind: "starting", device: target }, cx);
+            this.socket?.close();
+          })
+          .child(svg(`${ICONS}/rotate-ccw.svg`).size(14).text_color(t.muted))
+          .child(div().text_size(13).text_color(t.foreground).child("Reconnect display")));
+    }
     const repair = target?.booted && target.platform === "ios" && [
       div().h(1).mx(4).my(4).bg(t.border),
       h_flex().id("sim-repair-input").mx(4).px(8).py(6).gap(8).items_center().rounded(6).cursor_pointer()
@@ -515,6 +633,7 @@ export default class Simulator extends View {
         .child(div().text_size(11).text_color(t.dim).child("restarts SpringBoard")),
     ];
     return v_flex().id("simulator-menu").absolute().top(ROW + PAD + 4).left(PAD).right(PAD).pb(4)
+      .max_h(Math.max(80, this.size.height - ROW - PAD * 2 - 4)).overflow_y_scroll()
       .rounded(8).border(1).border_color(t.border).bg(t.popover).shadow_md()
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .children(rows.length ? rows : [div().p(10).text_size(12).text_color(t.dim).child("No simulators or emulators. Create one in Android Studio.")])
@@ -581,9 +700,12 @@ export default class Simulator extends View {
 
   // Press, drag and release are one finger, as in Maestro's device view.
   screen(w, h, radius) {
-    return div().id("screen").relative().w(w).h(h)
-      .children(this.stack.map((i) => image(this.frames[i]).absolute().top(0).left(0).w(w).h(h).rounded(radius)))
-      .on_mouse_down("left", (e) => {
+    return div().id("screen").flex_none().relative().w(w).h(h)
+      .children(setImage
+        ? [image(livePath(this.view)).absolute().top(0).left(0).w(w).h(h).rounded(radius)]
+        : this.stack.map((i) => image(this.frames[i]).absolute().top(0).left(0).w(w).h(h).rounded(radius)))
+      .on_mouse_down("left", (e, cx) => {
+        if (this.picking) { this.picking = false; cx.notify(); return; }
         this.focus.focus();
         const p = fraction(e);
         const input = this.session?.input;
@@ -613,15 +735,14 @@ export default class Simulator extends View {
     const note = this.note();
     const maxH = this.size.height - ROW - 2 * PAD - GAP - 2 * BEZEL - 2;
     const maxW = this.size.width - 2 * PAD - 2 * BEZEL - 2;
-    const screenH = Math.max(120, Math.min(maxH, maxW / this.aspect));
+    const screenH = Math.max(1, Math.floor(Math.min(maxH, maxW / this.aspect)));
     const screenW = Math.round(screenH * this.aspect);
     // Corners from the short side, so a landscape screen keeps the phone's corners.
-    const radius = Math.round(Math.min(screenW, screenH) * 0.13);
+    const radius = Math.round(Math.min(screenW, screenH) * (this.phase.device?.platform === "android" ? 0.055 : 0.13));
 
     const screen = note == null
       ? this.screen(screenW, screenH, radius)
-      : v_flex().w(screenW).h(screenH).rounded(radius).bg("#000000").items_center().justify_center().p(24)
-          .child(div().text_size(12).text_color(t.dim).child(note));
+      : this.placeholder(t, note, screenW, screenH, radius);
 
     return v_flex().id("herdr-simulator").relative().size_full().p(PAD).gap(GAP)
       .track_focus(this.focus)

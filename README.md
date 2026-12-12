@@ -12,13 +12,14 @@ This is a fork of [wobsoriano/herdr-sim](https://github.com/wobsoriano/herdr-sim
 
 - **See the device live.** The screen updates up to about 45 times a second, as fast as the emulator sends it, and nothing is redrawn while the screen is still.
 - **Use it in place.** Click to tap, drag to swipe, scroll with your mouse or trackpad, and type with your keyboard.
-- **Press its buttons.** One row above the screen holds Stop, the device picker, then Home, Lock, Volume and Rotate, and on iOS the on-screen keyboard.
+- **Press its buttons.** One row above the screen holds Stop, the device picker, then Back on Android, Home, Lock, Volume and Rotate, and on iOS the on-screen keyboard.
   - **Volume** is one button: click or scroll up to raise it, right-click or scroll down to lower it. On Android its icon shows the level: muted, low, mid or high.
   - **Rotate** turns the device: on Android between portrait and landscape, on iOS a quarter turn each press. Its icon is a phone drawn the way the device is held now.
-  - **Stop** shuts the device down. Pick it again to boot it.
+  - **Stop** shuts the device down. Click **Start device** to boot it again.
 - **Switch devices.** The picker lists every iOS simulator and Android emulator on your machine, with the running ones marked green. Pick one that's off and it starts. Android emulators run without a window of their own.
 - **Show two at once.** Each panel and pane has its own device, so an iPhone and an Android emulator can run side by side. A new pane starts on the device you picked last.
 - **Put it where you want it.** Open it from a Simulator button in the tab bar, next to Files and Changes, or as a pane in any layout.
+- **Reconnect Android.** Open the device picker and choose **Reconnect display** to refresh the stream and touch mapping while your apps keep running.
 - **Fix stuck taps.** On Xcode 27, taps on a simulator sometimes stop working. Repair input in the picker fixes them. It restarts SpringBoard, so open apps close.
 
 ## Install
@@ -86,7 +87,7 @@ Changes from [wobsoriano/herdr-sim](https://github.com/wobsoriano/herdr-sim):
 
 - **Android on Linux.** The SDK falls back to `~/Android/Sdk`, the helper finds the running emulator under `$XDG_RUNTIME_DIR/avd/running`, and iOS is only listed on macOS, so a missing `xcrun` doesn't hide the Android devices.
 - **Android frames show.** The helper used Node's `http` server, whose chunked encoding put chunk sizes inside every frame, so no frame was a valid image. It now writes the stream to the socket directly.
-- **Smoother and lighter.** A still screen sends nothing (identical frames are skipped), frames are written up to 50 times a second instead of 30, and each shows after 120 ms instead of 200.
+- **Smoother and lighter.** A still screen sends nothing (identical frames are skipped), frames are written up to 50 times a second instead of 30, and slow viewers keep only the latest pending frame. Herdr builds with `setImage` use memory directly. The file fallback waits 100 ms for the image cache to refresh.
 - **Native-speed input on Android.** Taps, drags, keys and the wheel go to the emulator over its own gRPC connection, about 0.3 ms each, instead of starting an `adb` process per event (about 16 ms). Drags follow the pointer, and Ctrl and Alt combinations reach the device.
 - **Real rotation on Android.** Rotate turns the emulator itself, so frames come the right way up and sharp both ways (540×1200 or 1200×540). Taps land where you point, in portrait-locked apps too.
 - **Stop button**, **one Volume button** with a level icon, and a **Rotate icon** that shows the orientation.

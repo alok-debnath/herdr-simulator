@@ -17,7 +17,7 @@ for (let u = 30; u <= 38; u++) KEYCODES[u] = u - 22;
 KEYCODES[39] = 7;
 const SHIFT = 225;
 const MODIFIERS = new Set([224, 225, 226, 227]);
-const BUTTONS = { home: 3, lock: 26 };
+const BUTTONS = { back: 4, home: 3, lock: 26 };
 const VOLUME = { 233: 24, 234: 25 };
 
 // The emulator's serial (emulator-5554) for an AVD name, or null when it isn't running.
@@ -29,17 +29,44 @@ done`, "sh", avd]);
   return r.stdout.trim() || null;
 }
 
-export async function startAndroid(device) {
-  const serial = await serialOf(device.avd);
-  if (!serial) throw new Error(`${device.name} has no adb connection yet`);
-  const m = /(\d+)x(\d+)/.exec((await adb(serial, ["shell", "wm", "size"])).stdout);
-  const size = m ? { width: Number(m[1]), height: Number(m[2]) } : { width: 1080, height: 2220 };
-  // Rotation follows the emulator, the way a phone follows how it's held.
-  await adb(serial, ["shell", "settings", "put", "system", "accelerometer_rotation", "1"]);
-  const port = await startStream(serial);
+// ADB can see an emulator well before Android's window manager is ready.
+// Keep the same loading view and poll just the display, without restarting
+// the stream helper or enumerating all devices on every attempt.
+export async function waitForDisplay(read, pause, active, now = Date.now) {
+  const start = now();
+  while (active()) {
+    const output = await read();
+    if (!active()) return null;
+    const match = /(\d+)\s*x\s*(\d+)/i.exec(output);
+    if (match && Number(match[1]) && Number(match[2])) {
+      return { width: Number(match[1]), height: Number(match[2]) };
+    }
+    const elapsed = now() - start;
+    if (elapsed >= 45000) throw new Error("Android hasn’t finished starting. Check the emulator or try again.");
+    await pause(elapsed < 3000 ? 250 : 1000);
+  }
+  return null;
+}
+
+export async function startAndroid(device, pause, active) {
+  let serial = await serialOf(device.avd);
+  const size = await waitForDisplay(async () => {
+    serial ??= await serialOf(device.avd);
+    if (!serial) return "";
+    const result = await adb(serial, ["shell", "wm", "size"]);
+    if (result.code !== 0) {
+      serial = null;
+      return "";
+    }
+    return result.stdout;
+  }, pause, active);
+  if (!size) return null;
+  const [port] = await Promise.all([
+    startStream(serial),
+    adb(serial, ["shell", "settings", "put", "system", "accelerometer_rotation", "1"]),
+  ]);
   const input = new AdbInput(serial, size);
-  await input.orient();
-  await input.connect(port);
+  await Promise.all([input.orient(), input.connect(port)]);
   return { device, serial, size, input, host: "127.0.0.1", port, path: "/stream" };
 }
 
@@ -55,8 +82,12 @@ async function startStream(serial) {
   const port = String(27000 + Number(consolePort));
   const script = [
     'nc -z 127.0.0.1 "$3" && exit 0',
+    'if node --version >/dev/null 2>&1; then',
+    'nohup node "$1" "$2" "$3" "$4" >/dev/null 2>&1 &',
+    'else',
     'nohup "${SHELL:-/bin/zsh}" -lic \'exec node "$@"\' node "$1" "$2" "$3" "$4" >/dev/null 2>&1 &',
-    'for i in $(seq 50); do sleep 0.1; nc -z 127.0.0.1 "$3" && exit 0; done',
+    'fi',
+    'for i in $(seq 100); do sleep 0.05; nc -z 127.0.0.1 "$3" && exit 0; done',
     'exit 1',
   ].join("\n");
   const r = await exec("sh", ["-c", script, "sh", `${appHome()}/mods/herdr-simulator/android-stream.mjs`, consolePort, port, String(STREAM_WIDTH)]);
@@ -101,7 +132,13 @@ export class AdbInput {
     const proposed = /mProposedRotation=(-?\d+)/.exec(r.stdout);
     if (display) this.display = Number(display[1]) / 90;
     // No sensor reading yet: the emulator is held the way the display is drawn.
-    this.turned = proposed && Number(proposed[1]) >= 0 ? Number(proposed[1]) : this.display;
+    if (!this.frameRotation || !this.socket) this.turned = proposed && Number(proposed[1]) >= 0 ? Number(proposed[1]) : this.display;
+  }
+
+  showFrame(turned, changedAspect) {
+    this.frameRotation = Number.isInteger(turned) && turned >= 0 && turned <= 3;
+    if (this.frameRotation && this.socket) this.turned = turned;
+    else if (changedAspect) this.run(() => this.orient());
   }
 
   // Commands run one at a time, in order. Input is fire-and-forget, so a failure is logged.

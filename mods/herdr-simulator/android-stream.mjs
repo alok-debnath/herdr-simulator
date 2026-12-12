@@ -14,6 +14,7 @@
 //   {"t":"touch","x":540,"y":1200,"p":1}   p 1 = down or move, 0 = up
 //   {"t":"key","e":0,"k":4}                e 0 = down, 1 = up; k a USB HID usage
 //   {"t":"scroll","x0":..,"y0":..,"x1":..,"y1":..,"w":1080,"h":2400}
+import { messages, screenshot, send } from "./frames.mjs";
 import net from "node:net";
 import http2 from "node:http2";
 import { readFileSync, readdirSync } from "node:fs";
@@ -48,32 +49,6 @@ const varint = (n) => {
   return out;
 };
 
-// The `image` bytes (field 4) of an Image message.
-function imageBytes(msg) {
-  let i = 0;
-  const read = () => {
-    let v = 0;
-    for (let shift = 0; ; shift += 7) {
-      const b = msg[i++];
-      v += (b & 127) * 2 ** shift;
-      if (!(b & 128)) return v;
-    }
-  };
-  while (i < msg.length) {
-    const key = read();
-    const type = key & 7;
-    if (type === 2) {
-      const len = read();
-      if (key >> 3 === 4) return msg.subarray(i, i + len);
-      i += len;
-    } else if (type === 0) read();
-    else if (type === 1) i += 8;
-    else if (type === 5) i += 4;
-    else return null;
-  }
-  return null;
-}
-
 const viewers = new Set();
 // The emulator only sends a frame when the screen changes, so a new viewer starts from the last one.
 let last = null;
@@ -101,26 +76,15 @@ call.end(Buffer.concat([prefix, Buffer.from(format)]));
 call.on("error", () => process.exit(1));
 call.on("close", () => process.exit(0));
 
-let pending = Buffer.alloc(0);
-call.on("data", (chunk) => {
-  pending = Buffer.concat([pending, chunk]);
-  while (pending.length >= 5) {
-    const len = pending.readUInt32BE(1);
-    if (pending.length < 5 + len) break;
-    const png = imageBytes(pending.subarray(5, 5 + len));
-    pending = pending.subarray(5 + len);
-    // An inactive display sends empty images.
-    if (!png?.length) continue;
-    // A still screen keeps sending the same picture: skip it, so nothing downstream
-    // writes, reloads or redraws a frame that didn't change.
-    if (last?.equals(png)) continue;
-    last = Buffer.from(png);
-    for (const socket of viewers) send(socket, last);
-  }
-});
+call.on("data", messages((message) => {
+  const { png, turned } = screenshot(message);
+  if (!png?.length || (last?.turned === turned && last.png.equals(png))) return;
+  const rotation = turned == null ? "" : `X-Rotation: ${turned}\r\n`;
+  const header = `--frame\r\nContent-Type: image/png\r\n${rotation}Content-Length: ${png.length}\r\n\r\n`;
+  last = { png, header, turned };
+  for (const socket of viewers) send(socket, last);
+}));
 
-// One write per frame. A viewer that can't keep up skips frames instead of
-// queueing them, so it always gets the newest picture.
 // One unary gRPC call to the emulator. Resolves when it answers; input never waits
 // on the answer's contents.
 function unary(method, msg) {
@@ -180,14 +144,19 @@ function scroll(c) {
   const { x, y } = scrolling;
   enqueue({ move: true, run: () => touch(x, y, true) });
   clearTimeout(scrolling.timer);
-  scrolling.timer = setTimeout(() => {
-    const end = scrolling;
-    scrolling = null;
-    enqueue({ run: () => touch(end.x, end.y, false) });
-  }, SCROLL_IDLE_MS);
+  scrolling.timer = setTimeout(endScroll, SCROLL_IDLE_MS);
+}
+
+function endScroll() {
+  if (!scrolling) return;
+  clearTimeout(scrolling.timer);
+  const end = scrolling;
+  scrolling = null;
+  enqueue({ run: () => touch(end.x, end.y, false) });
 }
 
 function command(c) {
+  if (c.t === "touch") endScroll();
   if (c.t === "touch") enqueue({ move: c.p === 1 && c.moving, run: () => touch(c.x, c.y, c.p === 1) });
   else if (c.t === "key") enqueue({ run: () => key(c.e === 1, c.k) });
   else if (c.t === "scroll") scroll(c);
@@ -209,11 +178,6 @@ function takeInput(socket, rest) {
   socket.setEncoding("utf8");
   socket.on("data", lines);
   lines("");
-}
-
-function send(socket, png) {
-  if (socket.writableLength > 0) return;
-  socket.write(Buffer.concat([Buffer.from(`--frame\r\nContent-Type: image/png\r\nContent-Length: ${png.length}\r\n\r\n`), png, Buffer.from("\r\n")]));
 }
 
 // Raw sockets, not node:http: http's chunked transfer encoding puts chunk sizes
