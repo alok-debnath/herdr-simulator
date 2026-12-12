@@ -4,13 +4,16 @@ import { once } from "node:events";
 import { createServer } from "node:http2";
 import { createConnection } from "node:net";
 import { fork } from "node:child_process";
-import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as pause } from "node:timers/promises";
 
 test("Android bridge streams to two views, resizes and releases a disconnected touch", { timeout: 10000 }, async (t) => {
-  const home = mkdtempSync(join(tmpdir(), "sim test "));
+  const root = mkdtempSync(join(tmpdir(), "sim test "));
+  const home = join(root, "linked home");
+  mkdirSync(join(root, "actual"));
+  symlinkSync(join(root, "actual"), home, process.platform === "win32" ? "junction" : "dir");
   const mod = join(home, "mods", "herdr-simulator");
   const folder = join(home, "mods", "herdr-simulator-screen");
   const discovery = join(home, "avd", "running");
@@ -53,7 +56,7 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
       child.kill();
       await done;
     }
-    rmSync(home, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
   });
   const [port] = await once(child, "message");
   function connect() {

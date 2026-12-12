@@ -18,6 +18,7 @@ import { messages, screenshot, send } from "./frames.mjs";
 import { openCapture, requestFormat, varint } from "./capture.mjs";
 import { ramFrames } from "./ram-frames.mjs";
 import { fileURLToPath } from "node:url";
+import { resolve } from "node:path";
 import net from "node:net";
 import http2 from "node:http2";
 import { readFileSync, readdirSync } from "node:fs";
@@ -50,8 +51,10 @@ function discover() {
 
 // Multiple Herdr homes may share the same emulator port. Only the home
 // containing this helper can load its local assets.
-const home = fileURLToPath(new URL("../../", import.meta.url)).slice(0, -1);
-const ramRequest = `GET /ram/${encodeURIComponent(home.replaceAll("\\", "/"))} `;
+// Node resolves symlinks in import.meta.url. Herdr may use the original
+// spelling (for example /var on macOS, which resolves to /private/var).
+const homes = [fileURLToPath(new URL("../../", import.meta.url)), resolve(process.argv[1], "../../..")];
+const ramRequests = homes.map((home) => `GET /ram/${encodeURIComponent(resolve(home).replaceAll("\\", "/"))} `);
 const viewers = new Set();
 let ram = null;
 let attempted = false;
@@ -302,7 +305,7 @@ net.createServer((socket) => {
       }
     });
     socket.write(HEAD);
-    subscribe(socket, initial.startsWith(ramRequest));
+    subscribe(socket, ramRequests.some((request) => initial.startsWith(request)));
     clearTimeout(idle);
     idle = null;
   });
