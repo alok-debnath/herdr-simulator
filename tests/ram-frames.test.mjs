@@ -4,6 +4,7 @@ import { lstatSync, existsSync, mkdtempSync, readFileSync, readdirSync, readlink
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ramFrames, shown } from "../mods/herdr-simulator/ram-frames.mjs";
+import { runtimeDirectory } from "../mods/herdr-simulator/capture.mjs";
 
 function fixture(t) {
   const folder = mkdtempSync(join(tmpdir(), "herdr-test-"));
@@ -26,18 +27,18 @@ test("Each frame gets its own file, made before use; old ones go and close clean
   const folder = fixture(t);
   const names = new Set();
   let resolve, reject;
+  const start = performance.now();
   const ring = ramFrames("5554", (packet) => resolve(packet), (err) => reject(err), folder);
   assert.ok(ring);
   t.after(() => ring.close());
   // Names for the next frames exist before any frame does.
   assert.equal(readdirSync(folder).filter((name) => name.startsWith("ram-5554-")).length, 16);
-  const start = performance.now();
   for (let index = 1; index <= 20; index++) {
     const next = new Promise((yes, no) => { resolve = yes; reject = no; });
     if (index === 1) ring.offer(frame(0));
     ring.offer(frame(index));
     const packet = await next;
-    if (index === 1) assert.ok(performance.now() - start >= 150, "a new name is used only after the watcher saw it");
+    if (index === 1) assert.ok(performance.now() - start >= 155, "a new name is used only after the watcher saw it");
     const name = named(packet);
     assert.match(name, /^ram-5554-[0-9a-f]{6}-\d+\.jpg$/);
     assert.ok(!names.has(name));
@@ -55,10 +56,11 @@ test("Each frame gets its own file, made before use; old ones go and close clean
   assert.deepEqual(readdirSync(folder), []);
 });
 
-test("Links a crashed run left are removed; other files are kept", (t) => {
+// Links into a private runtime folder exist only on Linux tmpfs.
+test("Links a crashed run left are removed; other files are kept", { skip: !runtimeDirectory() && "no private tmpfs" }, (t) => {
   const folder = fixture(t);
   const ring = ramFrames("5554", assert.fail, assert.fail, folder);
-  const left = readdirSync(folder);
+  const left = readdirSync(folder).filter((name) => name.startsWith("ram-"));
   // Leave links behind as a crash would, and a file that is not ours.
   writeFileSync(join(folder, "ram-5554-mine.jpg"), "existing");
   const again = ramFrames("5554", assert.fail, assert.fail, folder);

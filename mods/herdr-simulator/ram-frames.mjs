@@ -23,8 +23,8 @@ const AHEAD = 16;
 const COLD_MS = 160;
 // At most this many frames wait for views to move past them.
 const LIVE = 24;
-// A view that reports nothing this long while a frame waits is stuck: its
-// frames are released.
+// A view that reports nothing this long while frames wait for views is
+// stuck: its frames are released.
 const STUCK_MS = 1000;
 
 const screen = fileURLToPath(new URL("../herdr-simulator-screen/", import.meta.url));
@@ -94,12 +94,17 @@ export function ramFrames(port, publish, fallback, folder = screen, runtime = ru
       const file = files.get(sequence);
       let live = 0;
       for (const seq of files.keys()) if (seq < sequence) live++;
-      if (now - file.created < COLD_MS || live >= LIVE) {
+      // Too many frames wait for views: hold this one until a view reports.
+      if (live >= LIVE) {
         waiting ??= now;
-        timer = setTimeout(flush, Math.max(4, Math.ceil(COLD_MS - (now - file.created))));
+        timer = setTimeout(flush, 16);
         return;
       }
       waiting = null;
+      if (now - file.created < COLD_MS) {
+        timer = setTimeout(flush, Math.max(4, Math.ceil(COLD_MS - (now - file.created))));
+        return;
+      }
       const frame = pending;
       pending = null;
       const { png, turned, timestamp, raw } = frame;
