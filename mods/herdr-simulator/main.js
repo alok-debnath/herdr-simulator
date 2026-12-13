@@ -124,7 +124,7 @@ export default class Simulator extends View {
     this.rate = 0;
     this.count = 0;
     this.sampleTime = Date.now();
-    this.ramPaths = null;
+    this.ramPaths = this.ramSeqs = null;
     this.aspect = 1260 / 2736;
     this.size = { width: 360, height: 720 };
     this.focus = cx.focus_handle();
@@ -429,7 +429,11 @@ export default class Simulator extends View {
       if (frame.path) {
         const prior = sameScreen ? this.ramPaths ?? [] : [];
         this.ramPaths = [...prior.slice(-2), frame.path];
-      } else this.ramPaths = null;
+        // Tell the helper which frames are drawn, so it changes none of them.
+        const seqs = sameScreen ? this.ramSeqs ?? [] : [];
+        this.ramSeqs = frame.seq == null ? null : [...seqs.slice(-2), frame.seq];
+        if (this.ramSeqs) this.socket?.write(`SHOWN ${this.ramSeqs.join(" ")}\n`).catch(() => {});
+      } else this.ramPaths = this.ramSeqs = null;
       if (slot != null) {
         // Never display files left by a previous device or unwritten slots.
         const prior = sameScreen ? this.stack : [];
@@ -480,7 +484,9 @@ export default class Simulator extends View {
       const captured = capture ? Number(capture[1]) / 1000 : undefined;
       const slot = useRam && /X-Slot: (\d+) (\d+) (\d+)/i.exec(header);
       if (slot && Number(slot[1]) < 16 && Number(slot[2]) && Number(slot[3])) {
+        const seq = /X-Seq: (\d+)/i.exec(header);
         latest = { path: `mods/herdr-simulator-screen/ram-${slotGroup}-${slot[1]}.jpg`, aspect: Number(slot[2]) / Number(slot[3]),
+          seq: seq ? Number(seq[1]) : null,
           turned, captured, size: `${slot[2]}×${slot[3]}`, format: !android ? "MJPEG" : capture?.[2] === "raw" ? "RGBA" : "PNG" };
       } else if (bytes.length) {
         latest = { bytes, aspect: imageAspect(bytes) ?? this.aspect, turned, captured,
@@ -516,7 +522,7 @@ export default class Simulator extends View {
       // The helper releases its links when the last viewer leaves. Drop
       // their image elements before the watcher tries to reload them.
       if (this.ramPaths) {
-        this.ramPaths = null;
+        this.ramPaths = this.ramSeqs = null;
         if (!this.closed && this.phase.kind === "live") {
           this.lift(null);
           this.set({ kind: "starting", device }, cx);

@@ -4,7 +4,8 @@
 # uv (for python-xlib) and node. It starts a headless Weston with Xwayland, a
 # throwaway Herdr home and core, installs the pane mods there, then streams
 # 160 numbered frames through Low latency and Compatibility mode and reads
-# the pixels back.
+# the pixels back. A third pass ("behind") runs Low latency at 60 fps while
+# the view gets its frames in 100 ms bursts, as when it is busy with input.
 #
 #   scripts/bench/run.sh            # prints results; exit 1 if Low latency fails
 #
@@ -42,10 +43,12 @@ echo '{"frame.welcomed":"skipped"}' > "$HERDR_APP_HOME/shared.json"
 node "$repo/cli.mjs" install --pane-only --no-shortcuts --yes >/dev/null
 port=$((38000 + RANDOM % 1000))
 # One port per mode: a view keeps running after its layout is switched away.
-port_of() { [[ $1 == fast ]] && echo "$port" || echo $((port + 1)); }
-for mode in fast compatible; do
+modes=(fast compatible behind)
+port_of() { case $1 in fast) echo "$port" ;; compatible) echo $((port + 1)) ;; *) echo $((port + 2)) ;; esac; }
+display_of() { [[ $1 == compatible ]] && echo compatible || echo fast; }
+for mode in "${modes[@]}"; do
   printf '{"id":"root","type":"column","children":[{"id":"view","type":"block","content":{"mod":"herdr-simulator","props":{"frames":"bench-%s","bench":{"port":%d,"group":"%s","mode":"%s"}}}}]}\n' \
-    "$mode" "$(port_of "$mode")" "$(port_of "$mode")" "$mode" > "$HERDR_APP_HOME/layouts/bench-$mode.json"
+    "$mode" "$(port_of "$mode")" "$(port_of "$mode")" "$(display_of "$mode")" > "$HERDR_APP_HOME/layouts/bench-$mode.json"
 done
 WAYLAND_DISPLAY= setsid "$app" >"$root/app.log" 2>&1 </dev/null &
 app_pid=$!
@@ -53,16 +56,19 @@ for _ in $(seq 100); do "$app" status >/dev/null 2>&1 && break; sleep 0.2; done
 version=$("$app" --version | awk '{print $2}')
 
 fail=0
-for mode in fast compatible; do
+for mode in "${modes[@]}"; do
   "$app" do layout.switch --name "bench-$mode" >/dev/null
-  node "$here/frames.mjs" "$(port_of "$mode")" "$(port_of "$mode")" 25 "$root/sent-$mode" &
+  if [[ $mode == behind ]]; then interval=16 stall=100; else interval=25 stall=0; fi
+  BENCH_STALL=$stall node "$here/frames.mjs" "$(port_of "$mode")" "$(port_of "$mode")" "$interval" "$root/sent-$mode" &
   server=$!
   ( sleep 3; import -display "$DISPLAY" -window Herdr "$root/shot-$mode.png" 2>/dev/null || true ) &
   uv run -q --with python-xlib python "$here/sample.py" 8.5 >"$root/seen-$mode"
   wait "$server" || true
   result=$(node "$here/analyze.mjs" "$root/sent-$mode" "$root/seen-$mode")
   echo "Herdr $version $mode: $result"
-  if [[ $mode == fast ]] && ! node -e 'const r=JSON.parse(process.argv[1]); process.exit(r.backwards||r.blanks||r.final!==160||r.shown<80?1:0)' "$result"; then
+  # Bursts show fewer frames by design; what matters is order and the end.
+  least=$([[ $mode == behind ]] && echo 10 || echo 80)
+  if [[ $mode != compatible ]] && ! node -e 'const r=JSON.parse(process.argv[1]); process.exit(r.backwards||r.blanks||r.final!==160||r.shown<+process.argv[2]?1:0)' "$result" "$least"; then
     fail=1
   fi
 done

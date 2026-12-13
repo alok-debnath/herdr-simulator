@@ -158,10 +158,16 @@ project also ships a layout with a **Simulator** tab; see the
     On Android, request `/ram/<encoded app home>`. The helper
     only offers shared slots to its own home. `ram-frames.mjs` holds 16 slots per emulator or iOS view
     on private tmpfs or behind local hard links and publishes their slot, dimensions and
-    rotation over the multipart connection with a zero-length body. Keep the
-    latest three layers visible. Touch the link four slots behind the most
-    recent frame so the watcher has 12 frame intervals to retire its cache
-    entry before reuse. A 120 ms setup delay lets stale links expire.
+    rotation and sequence number (`X-Seq`) over the multipart connection with
+    a zero-length body. Keep the latest three layers visible. After each new
+    frame the view writes `SHOWN <seq> <seq> <seq>`: the frames it draws now.
+    Touch a slot's link only once no view draws it and every view has drawn
+    a newer frame, and reuse it 160 ms later, after the watcher has retired
+    its cache entry. When no slot is free, the newest frame waits: a view that
+    falls behind gets fewer frames, never a changed one. A view silent for 1 s
+    while a frame waits is dropped; a hidden view (rate 0) keeps its frames.
+    Without reports (an older view), keep the newest four frames. New links
+    count as touched at startup.
     Compatibility mode and other platforms receive image bytes. Write at
     most once per 20 ms, cycling through nine files, and promote a frame
     after 100 ms. Only stack slots that have already been written.
@@ -220,7 +226,10 @@ project also ships a layout with a **Simulator** tab; see the
 - **Low latency rests on undocumented behavior**: Herdr re-reads a changed
   image after its file watcher batches the change (~80 ms), and the slot ring
   times its link updates around that. A Herdr update can change it and make
-  the picture freeze or flicker. Run `scripts/bench/run.sh` on each new Herdr
+  the picture freeze or flicker. Never time slot reuse by frame count alone:
+  a view busy with input reads several frames at once, loads a slot after
+  its link was touched, and Herdr then keeps that old picture for the slot's
+  next use (frames jump back while tapping). Run `scripts/bench/run.sh` on each new Herdr
   before adding it to `TESTED_HERDR`.
 - **Two Herdr homes can share one emulator.** Both reuse the helper on its
   port; a helper that only served its own home gave the other one PNG bytes.

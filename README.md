@@ -52,7 +52,7 @@ npx --allow-git=root --yes github:alok-debnath/herdr-simulator uninstall
 
 Run `install` again to change modes. If you previously used the manual installer, run `install` once to start managing that copy. The CLI saves a backup of the prior files, so uninstalling later restores the manual installation. Back up any customizations to the bundled layout before the first managed install.
 
-The CLI uses `~/.config/herdr-app` by default and honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. Keep `.herdr-simulator/install.json` inside that directory for rollback and restoration. To pin a version, replace the GitHub argument with `"github:alok-debnath/herdr-simulator#v1.0.0"`.
+The CLI uses `~/.config/herdr-app` by default and honors `HERDR_APP_HOME` and `XDG_CONFIG_HOME`. Keep `.herdr-simulator/install.json` inside that directory for rollback and restoration. To pin a version, replace the GitHub argument with `"github:alok-debnath/herdr-simulator#v1.1.0"`.
 
 ### Open the view later
 
@@ -123,7 +123,7 @@ Screen and input traffic stays on the local machine. Android views share a helpe
 
 ## Development
 
-Run `node --test` with Node 24. Run `scripts/bench/run.sh` (Linux; needs weston, uv and node) after each Herdr update: it starts a throwaway headless Herdr, streams numbered frames through both display modes and checks every pixel for stale, backward or blank frames. Add a version to `TESTED_HERDR` in `mods/herdr-simulator/display-mode.js` only after it passes. Installer tests use temporary Herdr homes. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
+Run `node --test` with Node 24. Run `scripts/bench/run.sh` (Linux; needs weston, uv and node) after each Herdr update: it starts a throwaway headless Herdr, streams numbered frames through both display modes, and once more through Low latency with the view receiving frames in bursts (as while you tap and drag), and checks every pixel for stale, backward or blank frames. Add a version to `TESTED_HERDR` in `mods/herdr-simulator/display-mode.js` only after it passes. Installer tests use temporary Herdr homes. The [CI workflow](.github/workflows/simulator.yml) runs the portable tests on Linux, macOS and Windows. Tests exercise Android gRPC and iOS MJPEG fixtures, startup, SDK discovery, rotation, input ordering and cleanup. Live desktop testing has covered Linux x86-64 with Herdr 0.1.21. Native macOS and Windows desktop verification is still pending.
 
 For a manual smoke test, switch modes, resize the panel, rotate during a drag, reconnect and close the last viewer. The bundled tab bar is based on Herdr 0.1.16 and may need updates when Herdr changes its tab bar.
 

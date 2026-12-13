@@ -1,7 +1,7 @@
 // Local JPEG relay for serve-sim. Keep the original WebSocket for input.
 import http from "node:http";
 import { createServer } from "node:net";
-import { ramFrames } from "./ram-frames.mjs";
+import { ramFrames, shown } from "./ram-frames.mjs";
 import { send } from "./frames.mjs";
 import { jpegSize, multipart } from "./mjpeg.mjs";
 
@@ -27,6 +27,18 @@ const server = createServer((socket) => {
       send(socket, packet);
     }, stop);
     if (!ring) return stop();
+    let pending = "";
+    socket.setEncoding("latin1");
+    socket.on("data", (chunk) => {
+      pending += chunk;
+      if (pending.length > 1024) return socket.destroy();
+      const lines = pending.split("\n");
+      pending = lines.pop();
+      for (const line of lines) {
+        const seqs = shown(line);
+        if (seqs) ring.hold(socket, seqs);
+      }
+    });
     const request = http.get(url, (response) => {
       if (response.statusCode !== 200) return stop();
       let previous;

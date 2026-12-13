@@ -16,7 +16,7 @@
 //   {"t":"scroll","x0":..,"y0":..,"x1":..,"y1":..,"w":1080,"h":2400}
 import { messages, screenshot, send } from "./frames.mjs";
 import { openCapture, requestFormat, varint } from "./capture.mjs";
-import { ramFrames } from "./ram-frames.mjs";
+import { ramFrames, shown } from "./ram-frames.mjs";
 import { isAbsolute, join } from "node:path";
 import net from "node:net";
 import http2 from "node:http2";
@@ -104,6 +104,7 @@ function subscribe(socket, screen) {
 }
 function release(socket) {
   const ring = socket.ring;
+  ring?.ram?.drop(socket);
   if (!ring || [...viewers].some((viewer) => viewer.ring === ring)) return;
   ring.ram?.close();
   rings.delete(ring.key);
@@ -343,10 +344,16 @@ net.createServer((socket) => {
       const lines = pending.split("\n");
       pending = lines.pop();
       for (const line of lines) {
+        const seqs = shown(line);
+        if (seqs) {
+          socket.ring?.ram?.hold(socket, seqs);
+          continue;
+        }
         const match = /^VIEW (\d{3}) (0|24|60)$/.exec(line);
         if (!match) continue;
         socket.width = Math.max(240, Math.min(720, Number(match[1])));
         socket.fps = Number(match[2]);
+        if (!socket.fps) socket.ring?.ram?.pause(socket);
         configureCapture();
       }
     });

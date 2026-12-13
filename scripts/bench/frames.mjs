@@ -7,9 +7,12 @@ import net from "node:net";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { crc32, deflateSync } from "node:zlib";
 import { join } from "node:path";
-import { ramFrames } from "../../mods/herdr-simulator/ram-frames.mjs";
+import { ramFrames, shown } from "../../mods/herdr-simulator/ram-frames.mjs";
 
 const [, , port, group, interval = "25", log] = process.argv;
+// BENCH_STALL=<ms>: hold slot headers and deliver them in bursts, the way a
+// view busy with input reads several at once and skips to the newest.
+const stall = Number(process.env.BENCH_STALL || 0);
 const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; };
 const chunk = (type, data) => {
   const body = Buffer.concat([Buffer.from(type), data]);
@@ -32,10 +35,18 @@ const server = net.createServer((socket) => socket.once("data", (request) => {
   const text = request.toString("latin1");
   socket.write("HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n");
   const home = /^GET \/ram\/([^ ]+) /.exec(text);
-  const ring = home && ramFrames(group, (packet) => socket.write(packet.header + "\r\n"),
+  let held = "";
+  if (stall) setInterval(() => { if (held) socket.write(held); held = ""; }, stall).unref();
+  const ring = home && ramFrames(group, (packet) => (stall ? (held += packet.header + "\r\n") : socket.write(packet.header + "\r\n")),
     (error) => { console.error(error); process.exit(1); },
     join(decodeURIComponent(home[1]), "mods", "herdr-simulator-screen"));
   if (home && !ring) { console.error("frames.mjs: shared slots unavailable for group " + group); process.exit(1); }
+  let lines = "";
+  socket.on("data", (chunk) => {
+    const all = (lines + chunk.toString("latin1")).split("\n");
+    lines = all.pop();
+    for (const line of all) { const seqs = shown(line); if (seqs) ring?.hold(socket, seqs); }
+  });
   // Give the view time to settle before the first numbered frame.
   setTimeout(() => {
     let i = 0;
