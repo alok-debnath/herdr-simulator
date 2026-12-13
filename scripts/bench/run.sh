@@ -5,7 +5,8 @@
 # throwaway Herdr home and core, installs the pane mods there, then streams
 # 160 numbered frames through Low latency and Compatibility mode and reads
 # the pixels back. A third pass ("behind") runs Low latency at 60 fps while
-# the view gets its frames in 100 ms bursts, as when it is busy with input.
+# the view gets its frames in 100 ms bursts, as when it is busy with input,
+# with frames as slow to decode as a real screen.
 #
 #   scripts/bench/run.sh            # prints results; exit 1 if Low latency fails
 #
@@ -59,7 +60,7 @@ fail=0
 for mode in "${modes[@]}"; do
   "$app" do layout.switch --name "bench-$mode" >/dev/null
   if [[ $mode == behind ]]; then interval=16 stall=100; else interval=25 stall=0; fi
-  BENCH_STALL=$stall node "$here/frames.mjs" "$(port_of "$mode")" "$(port_of "$mode")" "$interval" "$root/sent-$mode" &
+  BENCH_NOISE=$([[ $mode == behind ]] && echo 1) BENCH_STALL=$stall node "$here/frames.mjs" "$(port_of "$mode")" "$(port_of "$mode")" "$interval" "$root/sent-$mode" &
   server=$!
   ( sleep 3; import -display "$DISPLAY" -window Herdr "$root/shot-$mode.png" 2>/dev/null || true ) &
   uv run -q --with python-xlib python "$here/sample.py" 8.5 >"$root/seen-$mode"

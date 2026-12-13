@@ -90,15 +90,16 @@ test("launcher in a path with spaces relays MJPEG and removes slots on disconnec
   t.after(() => client.destroy());
   client.write("GET / HTTP/1.1\r\n\r\n");
   let text = "";
+  let link;
   for await (const chunk of client) {
     text += chunk;
-    if (text.includes("\r\n\r\n")) {
-      assert.deepEqual(readFileSync(join(screen, "ram-ios-panel-0.jpg")), jpeg);
+    const name = /X-Frame: (ram-ios-panel-[\w-]+\.jpg) 360 800\r\n/.exec(text)?.[1];
+    if (name) {
+      link = join(screen, name);
+      assert.deepEqual(readFileSync(link), jpeg);
       break;
     }
   }
-  assert.match(text, /X-Slot: 0 360 800/);
-  const link = join(screen, "ram-ios-panel-0.jpg");
   // The iterator closed the client. Allow time for the detached helper to exit.
   for (let i = 0; i < 40 && existsSync(link); i++) await pause(25);
   assert.equal(existsSync(link), false);

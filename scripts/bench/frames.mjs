@@ -6,6 +6,7 @@
 import net from "node:net";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { crc32, deflateSync } from "node:zlib";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { ramFrames, shown } from "../../mods/herdr-simulator/ram-frames.mjs";
 
@@ -18,14 +19,24 @@ const chunk = (type, data) => {
   const body = Buffer.concat([Buffer.from(type), data]);
   return Buffer.concat([u32(data.length), body, u32(crc32(body))]);
 };
+// BENCH_NOISE=1: noise around the sampled center, so each frame takes as
+// long to decode as a real screen.
+const noise = Boolean(process.env.BENCH_NOISE);
 const frames = [];
 for (let i = 1; i <= 160; i++) {
   const row = Buffer.alloc(540 * 3 + 1);
   row.fill(Buffer.from([i, 255, 0]), 1);
+  const random = noise ? randomBytes(1200 * row.length) : null;
+  const rows = Array.from({ length: 1200 }, (_, y) => {
+    if (!noise || Math.abs(y - 600) < 200) return row;
+    const busy = random.subarray(y * row.length, (y + 1) * row.length);
+    busy[0] = 0;
+    return busy;
+  });
   frames.push(Buffer.concat([
     Buffer.from("89504e470d0a1a0a", "hex"),
     chunk("IHDR", Buffer.concat([u32(540), u32(1200), Buffer.from([8, 2, 0, 0, 0])])),
-    chunk("IDAT", deflateSync(Buffer.concat(Array(1200).fill(row)), { level: 1 })),
+    chunk("IDAT", deflateSync(Buffer.concat(rows), { level: 1 })),
     chunk("IEND", Buffer.alloc(0)),
   ]));
 }

@@ -24,6 +24,9 @@ import { logEvent } from "./events.js";
 const RING = 9;
 const frameFiles = (set) => Array.from({ length: RING }, (_, i) => `mods/herdr-simulator-screen/${set}-${i}.jpg`);
 const RELOAD_MS = 100;
+// Shared frames: a frame drawn this long has loaded; at most this many layers.
+const SETTLE_MS = 120;
+const LAYERS = 8;
 // Up to 50 fps, as smooth as a swipe needs; each file in the ring holds a decoded
 // full-size frame (~12 MB). Writes catch up by at most one FRAME_MS, so a file
 // is rewritten (RING - 1) * FRAME_MS after its last write at the soonest, well
@@ -124,7 +127,7 @@ export default class Simulator extends View {
     this.rate = 0;
     this.count = 0;
     this.sampleTime = Date.now();
-    this.ramPaths = this.ramSeqs = null;
+    this.ramPaths = this.layers = null;
     this.aspect = 1260 / 2736;
     this.size = { width: 360, height: 720 };
     this.focus = cx.focus_handle();
@@ -427,13 +430,23 @@ export default class Simulator extends View {
       this.age = age >= 0 && age < 2000 ? Math.round(age) : null;
       // Keep two previous frames underneath while GPUI decodes the newest.
       if (frame.path) {
-        const prior = sameScreen ? this.ramPaths ?? [] : [];
-        this.ramPaths = [...prior.slice(-2), frame.path];
-        // Tell the helper which frames are drawn, so it changes none of them.
-        const seqs = sameScreen ? this.ramSeqs ?? [] : [];
-        this.ramSeqs = frame.seq == null ? null : [...seqs.slice(-2), frame.seq];
-        if (this.ramSeqs) this.socket?.write(`SHOWN ${this.ramSeqs.join(" ")}\n`).catch(() => {});
-      } else this.ramPaths = this.ramSeqs = null;
+        // Herdr draws nothing for an image still loading, so frames stack:
+        // the newest shows once loaded, and older ones show through until
+        // then. Keep every frame down to the newest one drawn SETTLE_MS ago,
+        // which has loaded by now, so the stack never shows blank.
+        const now = Date.now();
+        let layers = [...(sameScreen ? this.layers ?? [] : []), { path: frame.path, seq: frame.seq, at: now }];
+        let settled = layers.length - 1;
+        while (settled > 0 && now - layers[settled].at < SETTLE_MS) settled--;
+        layers = layers.slice(settled);
+        // A helper from before 1.1.1 reuses its files: keep the newest three.
+        const most = frame.seq == null ? 3 : LAYERS;
+        if (layers.length > most) layers = [...(frame.seq == null ? [] : [layers[0]]), ...layers.slice(frame.seq == null ? -3 : 1 - most)];
+        this.layers = layers;
+        this.ramPaths = layers.map((layer) => layer.path);
+        // Tell the helper which frames are drawn, so it deletes none of them.
+        if (layers.every((layer) => layer.seq != null)) this.socket?.write(`SHOWN ${layers.map((layer) => layer.seq).join(" ")}\n`).catch(() => {});
+      } else this.ramPaths = this.layers = null;
       if (slot != null) {
         // Never display files left by a previous device or unwritten slots.
         const prior = sameScreen ? this.stack : [];
@@ -482,10 +495,12 @@ export default class Simulator extends View {
       const turned = rotation ? Number(rotation[1]) : null;
       const capture = /X-Capture: (\d+) (raw|png)/i.exec(header);
       const captured = capture ? Number(capture[1]) / 1000 : undefined;
-      const slot = useRam && /X-Slot: (\d+) (\d+) (\d+)/i.exec(header);
-      if (slot && Number(slot[1]) < 16 && Number(slot[2]) && Number(slot[3])) {
+      // X-Frame names a file of its own; X-Slot is a helper from before 1.1.1.
+      const named = useRam && /X-Frame: (ram-[\w-]+\.jpg) (\d+) (\d+)/i.exec(header);
+      const slot = named || (useRam && /X-Slot: (\d+) (\d+) (\d+)/i.exec(header));
+      if (slot && (named || Number(slot[1]) < 16) && Number(slot[2]) && Number(slot[3])) {
         const seq = /X-Seq: (\d+)/i.exec(header);
-        latest = { path: `mods/herdr-simulator-screen/ram-${slotGroup}-${slot[1]}.jpg`, aspect: Number(slot[2]) / Number(slot[3]),
+        latest = { path: `mods/herdr-simulator-screen/${named ? slot[1] : `ram-${slotGroup}-${slot[1]}.jpg`}`, aspect: Number(slot[2]) / Number(slot[3]),
           seq: seq ? Number(seq[1]) : null,
           turned, captured, size: `${slot[2]}×${slot[3]}`, format: !android ? "MJPEG" : capture?.[2] === "raw" ? "RGBA" : "PNG" };
       } else if (bytes.length) {
@@ -522,7 +537,7 @@ export default class Simulator extends View {
       // The helper releases its links when the last viewer leaves. Drop
       // their image elements before the watcher tries to reload them.
       if (this.ramPaths) {
-        this.ramPaths = this.ramSeqs = null;
+        this.ramPaths = this.layers = null;
         if (!this.closed && this.phase.kind === "live") {
           this.lift(null);
           this.set({ kind: "starting", device }, cx);

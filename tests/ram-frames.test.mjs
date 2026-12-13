@@ -19,83 +19,90 @@ function frame(index) {
   return { png, turned: index % 4 };
 }
 
-test("Frame slots publish only the latest pending frame, wrap and clean up", { timeout: 4000 }, async (t) => {
+const named = (packet) => /X-Frame: (\S+) /.exec(packet.header)[1];
+const seqOf = (packet) => Number(/X-Seq: (\d+)/.exec(packet.header)[1]);
+
+test("Each frame gets its own file, made before use; old ones go and close cleans up", { timeout: 4000 }, async (t) => {
   const folder = fixture(t);
-  const paths = new Set();
+  const names = new Set();
   let resolve, reject;
   const ring = ramFrames("5554", (packet) => resolve(packet), (err) => reject(err), folder);
   assert.ok(ring);
   t.after(() => ring.close());
+  // Names for the next frames exist before any frame does.
+  assert.equal(readdirSync(folder).filter((name) => name.startsWith("ram-5554-")).length, 16);
+  const start = performance.now();
   for (let index = 1; index <= 20; index++) {
     const next = new Promise((yes, no) => { resolve = yes; reject = no; });
     if (index === 1) ring.offer(frame(0));
     ring.offer(frame(index));
     const packet = await next;
-    const slot = (index - 1) % 16;
-    const path = join(folder, `ram-5554-${slot}.jpg`);
-    paths.add(lstatSync(path).isSymbolicLink() ? readlinkSync(path) : path);
+    if (index === 1) assert.ok(performance.now() - start >= 150, "a new name is used only after the watcher saw it");
+    const name = named(packet);
+    assert.match(name, /^ram-5554-[0-9a-f]{6}-\d+\.jpg$/);
+    assert.ok(!names.has(name));
+    names.add(name);
+    assert.equal(seqOf(packet), index - 1);
     assert.equal(packet.png.length, 0);
     assert.equal(ring.last, packet);
-    assert.ok(packet.header.includes(`X-Slot: ${slot} 540 1200\r\nX-Seq: ${index - 1}\r\nX-Rotation: ${index % 4}\r\n`));
-    assert.deepEqual(readFileSync(path), frame(index).png);
+    assert.ok(packet.header.includes(`X-Frame: ${name} 540 1200\r\nX-Seq: ${index - 1}\r\nX-Rotation: ${index % 4}\r\n`));
+    assert.deepEqual(readFileSync(join(folder, name)), frame(index).png);
   }
-  assert.equal(paths.size, 16);
+  // Without reports, only the newest four published frames stay.
+  const kept = [...names].filter((name) => existsSync(join(folder, name)));
+  assert.deepEqual(kept, [...names].slice(-4));
   ring.close();
   assert.deepEqual(readdirSync(folder), []);
-  for (const path of paths) assert.equal(existsSync(path), false);
 });
 
-test("a conflicting file is preserved and partially created links are removed", (t) => {
+test("Links a crashed run left are removed; other files are kept", (t) => {
   const folder = fixture(t);
-  const path = join(folder, "ram-5554-3.jpg");
-  writeFileSync(path, "existing");
-  try {
-    const ring = ramFrames("5554", assert.fail, assert.fail, folder);
-    assert.ok(ring);
-    ring.close();
-    assert.fail("Should reject a conflicting file");
-  } catch (error) {
-    assert.match(error.message, /Frame path already in use/);
-  }
-  assert.deepEqual(readdirSync(folder), ["ram-5554-3.jpg"]);
-  assert.equal(readFileSync(path, "utf8"), "existing");
+  const ring = ramFrames("5554", assert.fail, assert.fail, folder);
+  const left = readdirSync(folder);
+  // Leave links behind as a crash would, and a file that is not ours.
+  writeFileSync(join(folder, "ram-5554-mine.jpg"), "existing");
+  const again = ramFrames("5554", assert.fail, assert.fail, folder);
+  t.after(() => again.close());
+  for (const name of left) assert.equal(lstatSync(join(folder, name), { throwIfNoEntry: false }), undefined);
+  assert.equal(readFileSync(join(folder, "ram-5554-mine.jpg"), "utf8"), "existing");
+  ring.close();
 });
 
-// Publishes frames as fast as the ring lets them out; resolves with the slot
-// of each, or stops after `ms` when the ring waits for a view's report.
+// Publishes frames as fast as the ring lets them out; resolves with the
+// packets, or stops after `ms` when the ring waits for a view's report.
 function pump(ring, packets, from, count, ms = 600) {
   return new Promise((resolve) => {
-    const slots = [];
+    const got = [];
     let index = from;
-    const timer = setTimeout(() => resolve(slots), ms);
+    const timer = setTimeout(() => resolve(got), ms);
     packets.next = (packet) => {
-      slots.push(Number(/X-Slot: (\d+)/.exec(packet.header)[1]));
-      if (slots.length === count) { clearTimeout(timer); resolve(slots); }
+      got.push(packet);
+      if (got.length === count) { clearTimeout(timer); resolve(got); }
       else ring.offer(frame(++index % 256));
     };
     ring.offer(frame(index % 256));
   });
 }
 
-test("A frame a view still draws is never rewritten, and the ring waits for the view", { timeout: 8000 }, async (t) => {
+test("A frame a view draws keeps its file, and the ring waits for the view", { timeout: 8000 }, async (t) => {
   const folder = fixture(t);
   const packets = {};
   const ring = ramFrames("5554", (packet) => packets.next(packet), assert.fail, folder);
   t.after(() => ring.close());
   ring.setRate(1000);
   const [first] = await pump(ring, packets, 0, 1);
-  const drawn = readFileSync(join(folder, `ram-5554-${first}.jpg`));
+  const drawn = readFileSync(join(folder, named(first)));
   ring.hold("view", [0]);
-  // Every later frame may still reach the view: the ring fills, then waits.
-  const more = await pump(ring, packets, 1, 40);
-  assert.equal(more.length, 15);
-  assert.ok(!more.includes(first));
-  // The view draws frames 0 and 15: 1..14 go back to the ring once cold.
-  ring.hold("view", [0, 15]);
-  const after = await pump(ring, packets, 100, 14, 2000);
-  assert.equal(after.length, 14);
-  assert.ok(!after.includes(first) && !after.includes(more.at(-1)));
-  assert.deepEqual(readFileSync(join(folder, `ram-5554-${first}.jpg`)), drawn);
+  // Every later frame may still reach the view: at most 24 wait, then the ring stops.
+  const more = [...await pump(ring, packets, 1, 40, 900)];
+  assert.equal(more.length, 23);
+  // The view draws frames 0 and 23: 1..22 go.
+  ring.hold("view", [0, 23]);
+  for (const packet of more.slice(0, -1)) assert.equal(existsSync(join(folder, named(packet))), false);
+  assert.ok(existsSync(join(folder, named(more.at(-1)))));
+  const after = await pump(ring, packets, 100, 10, 2000);
+  assert.equal(after.length, 10);
+  assert.deepEqual(readFileSync(join(folder, named(first))), drawn);
 });
 
 test("A view that stops reporting while a frame waits is dropped after a second", { timeout: 8000 }, async (t) => {
@@ -106,7 +113,7 @@ test("A view that stops reporting while a frame waits is dropped after a second"
   ring.setRate(1000);
   await pump(ring, packets, 0, 1);
   ring.hold("view", [0]);
-  assert.equal((await pump(ring, packets, 1, 40)).length, 15);
+  assert.equal((await pump(ring, packets, 1, 40, 900)).length, 23);
   const late = await pump(ring, packets, 50, 5, 2500);
   assert.equal(late.length, 5);
 });
@@ -120,13 +127,11 @@ test("A paused view keeps its frames however long", { timeout: 8000 }, async (t)
   const [first] = await pump(ring, packets, 0, 1);
   ring.hold("view", [0]);
   ring.pause("view");
-  await pump(ring, packets, 1, 40);
-  const later = await pump(ring, packets, 50, 40, 1500);
-  assert.equal(later.length, 0);
+  await pump(ring, packets, 1, 40, 900);
+  assert.equal((await pump(ring, packets, 50, 40, 1500)).length, 0);
+  assert.ok(existsSync(join(folder, named(first))));
   ring.drop("view");
-  const freed = await pump(ring, packets, 90, 3, 1500);
-  assert.equal(freed.length, 3);
-  assert.ok(first >= 0);
+  assert.equal((await pump(ring, packets, 90, 3, 1500)).length, 3);
 });
 
 test("View reports parse strictly", () => {

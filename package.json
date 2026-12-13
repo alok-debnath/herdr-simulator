@@ -1,6 +1,6 @@
 {
   "name": "herdr-simulator",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Run Android emulators and iOS simulators inside Herdr Desktop",
   "license": "MIT",
   "repository": "github:alok-debnath/herdr-simulator",

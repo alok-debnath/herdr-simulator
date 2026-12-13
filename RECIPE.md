@@ -206,18 +206,26 @@ project also ships a layout with a **Simulator** tab; see the
     `herdr-simulator.devices` keyed by view, plus `herdr-simulator.device` for the last pick.
   - **Frames on screen**: use in-memory frames when Herdr provides `setImage`.
     On Android, request `/ram/<encoded app home>`. The helper
-    only offers shared slots to its own home. `ram-frames.mjs` holds 16 slots per emulator or iOS view
-    on private tmpfs or behind local hard links and publishes their slot, dimensions and
-    rotation and sequence number (`X-Seq`) over the multipart connection with
-    a zero-length body. Keep the latest three layers visible. After each new
-    frame the view writes `SHOWN <seq> <seq> <seq>`: the frames it draws now.
-    Touch a slot's link only once no view draws it and every view has drawn
-    a newer frame, and reuse it 160 ms later, after the watcher has retired
-    its cache entry. When no slot is free, the newest frame waits: a view that
-    falls behind gets fewer frames, never a changed one. A view silent for 1 s
-    while a frame waits is dropped; a hidden view (rate 0) keeps its frames.
-    Without reports (an older view), keep the newest four frames. New links
-    count as touched at startup.
+    only offers shared frames to its own home. `ram-frames.mjs` gives every
+    frame its own file name, `ram-<port>-<session>-<seq>.jpg`: a link on
+    private tmpfs (or a hard link to a hidden backing file elsewhere). It
+    creates each name 160 ms before use, so Herdr's watcher reports the new
+    path before any view loads it, then writes the picture to the link's
+    target outside Herdr's folder, which reports nothing. It publishes
+    `X-Frame: <name> <width> <height>`, `X-Seq` and rotation over the
+    multipart connection with a zero-length body. A path is never written
+    twice, so Herdr can never hold an old picture for it.
+    Herdr draws nothing for an image still loading, so the view stacks
+    frames: every frame down to the newest one drawn 120 ms ago (loaded by
+    then), at most eight. After each new frame it writes
+    `SHOWN <seq> ...`: the frames it draws now. Delete a frame's file only
+    once no view draws it and every view has drawn a newer frame. At most
+    24 published frames wait; then the newest frame waits too, so a view
+    that falls behind gets fewer frames, never a missing one. A view silent
+    for 1 s while a frame waits is dropped; a hidden view (rate 0) keeps its
+    frames. Without reports (an older view), keep the newest four frames.
+    At startup remove links a crashed run left. The view still reads
+    `X-Slot` from a helper before 1.1.1 and then keeps three layers.
     Compatibility mode and other platforms receive image bytes. Write at
     most once per 20 ms, cycling through nine files, and promote a frame
     after 100 ms. Only stack slots that have already been written.
@@ -275,11 +283,12 @@ project also ships a layout with a **Simulator** tab; see the
   Android helper exits meanwhile, so reopening starts it again before reading.
 - **Low latency rests on undocumented behavior**: Herdr re-reads a changed
   image after its file watcher batches the change (~80 ms), and the slot ring
-  times its link updates around that. A Herdr update can change it and make
-  the picture freeze or flicker. Never time slot reuse by frame count alone:
-  a view busy with input reads several frames at once, loads a slot after
-  its link was touched, and Herdr then keeps that old picture for the slot's
-  next use (frames jump back while tapping). Run `scripts/bench/run.sh` on each new Herdr
+  times its file names around that. A Herdr update can change it and make
+  the picture freeze or flicker. Never reuse a file name for a new frame:
+  a view busy with input reads several frames at once and loads a file
+  after the watcher saw it change, and Herdr then keeps that old picture
+  (frames jump back while tapping). Never show only the newest frames
+  either: if all of them are still loading, the screen flashes blank. Run `scripts/bench/run.sh` on each new Herdr
   before adding it to `TESTED_HERDR`.
 - **Two Herdr homes can share one emulator.** Both reuse the helper on its
   port; a helper that only served its own home gave the other one PNG bytes.

@@ -84,24 +84,25 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
     }
     assert.fail("Timed out waiting for the bridge");
   }
-  await until(() => seen.includes("X-Slot: 0 540 1200"));
+  await until(() => seen.includes("X-Frame: ram-"));
   assert.match(seen, /X-Rotation: 3/);
   const second = connect();
   let secondSeen = "";
   second.on("data", (data) => { secondSeen += data; });
   second.write("GET /ram/" + encodeURIComponent(other.replaceAll("\\", "/")) + " HTTP/1.1\r\nX-Width: 432\r\n\r\n");
-  await until(() => secondSeen.includes("X-Slot: 0 540 1200"));
-  assert.deepEqual(readFileSync(join(otherFolder, "ram-7777-0.jpg")), png);
+  await until(() => secondSeen.includes("X-Frame: ram-"));
+  assert.deepEqual(readFileSync(join(otherFolder, /X-Frame: (\S+) /.exec(secondSeen)[1])), png);
   // A folder that is not a screen mod gets plain image bytes, no links.
   const stranger = connect();
   let strangerSeen = Buffer.alloc(0);
   stranger.on("data", (data) => { strangerSeen = Buffer.concat([strangerSeen, data]); });
   stranger.write("GET /ram/" + encodeURIComponent(root.replaceAll("\\", "/")) + " HTTP/1.1\r\n\r\n");
   await until(() => strangerSeen.includes(png));
-  assert.ok(!strangerSeen.includes("X-Slot"));
+  assert.ok(!strangerSeen.includes("X-Frame"));
   second.destroy();
   stranger.destroy();
-  assert.deepEqual(readFileSync(join(folder, "ram-7777-0.jpg")), png);
+  const drawn = join(folder, /X-Frame: (\S+) /.exec(seen)[1]);
+  assert.deepEqual(readFileSync(drawn), png);
   const before = calls.length;
   view.write("VIEW 528 60\n");
   await until(() => calls.length > before);
@@ -111,7 +112,7 @@ test("Android bridge streams to two views, resizes and releases a disconnected t
   view.write("VIEW 528 0\n");
   await pause(150);
   assert.equal(opened(), streams);
-  assert.ok(existsSync(join(folder, "ram-7777-0.jpg")), "slots survive a pause");
+  assert.ok(existsSync(drawn), "frames survive a pause");
   const shown = seen.length;
   view.write("VIEW 528 60\n");
   await until(() => opened() > streams && seen.length > shown);
