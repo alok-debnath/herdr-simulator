@@ -8,13 +8,14 @@
 //   writing it reports nothing;
 // - a frame's file is deleted only once no view draws it ("SHOWN <seq> ..."
 //   from each view) and every view has drawn a newer one.
-// Prefer private tmpfs on Linux. Other hosts use a hidden backing file
-// and a hard link in the same directory (no Windows symlink privileges).
+// Prefer private tmpfs on Linux and the private temp folder on macOS. Other
+// hosts use a hidden backing file and a hard link in the same directory (no
+// Windows symlink privileges).
 import { linkSync, lstatSync, mkdtempSync, readdirSync, readlinkSync, rmSync,
   symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { runtimeDirectory } from "./capture.mjs";
+import { pictureDirectory } from "./capture.mjs";
 import { join } from "node:path";
 
 // Names created ahead of use: enough for COLD_MS at 60 fps.
@@ -29,7 +30,7 @@ const STUCK_MS = 1000;
 
 const screen = fileURLToPath(new URL("../herdr-simulator-screen/", import.meta.url));
 
-export function ramFrames(port, publish, fallback, folder = screen, runtime = runtimeDirectory()) {
+export function ramFrames(port, publish, fallback, folder = screen, runtime = pictureDirectory()) {
   if (!/^([0-9]+|ios-[\w-]+)$/.test(port)) return null;
   const prefix = `ram-${port}-`;
   const ours = (link) => {

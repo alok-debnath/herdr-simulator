@@ -1,13 +1,14 @@
 import { InputQueue } from "./input-queue.js";
 import { exec } from "herdr";
 import { WebSocket } from "websocket";
+import { WITH_XCODE } from "./xcode.js";
 
 // Run through an interactive login shell so npx resolves the same node the
 // person's terminals do; the login-only PATH can point at a different one.
 // On Xcode 27 serve-sim types through a Device Hub bridge that drops keys
 // unless Device Hub is the frontmost app; without it, keys take the same
 // path as touches.
-const SERVE_SIM = "SERVE_SIM_DISABLE_DEVICE_HUB_KEYBOARD=1 exec \"${SHELL:-/bin/zsh}\" -lic 'npx --yes serve-sim@0.1.49 \"$@\"' serve-sim \"$@\"";
+const SERVE_SIM = WITH_XCODE + "SERVE_SIM_DISABLE_DEVICE_HUB_KEYBOARD=1 exec \"${SHELL:-/bin/zsh}\" -lic 'npx --yes serve-sim@0.1.49 \"$@\"' serve-sim \"$@\"";
 
 // The helper's /ws input protocol: one tag byte, then a JSON body.
 const TAG = { touch: 0x03, button: 0x04, key: 0x06, rotate: 0x07, scroll: 0x0b, keyboard: 0x0c };
@@ -41,7 +42,8 @@ const UNSHIFTED = {
 const MODIFIERS = [["control", 224], ["shift", 225], ["alt", 226]];
 
 export async function serveSim(args) {
-  const r = await exec("sh", ["-c", SERVE_SIM, "sh", ...args]);
+  // The first run downloads serve-sim, which can outlast exec's 30 s default.
+  const r = await exec("sh", ["-c", SERVE_SIM, "sh", ...args], { timeout: 120000 });
   if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().split("\n").pop() || "serve-sim failed");
   return r.stdout.trim().split("\n").findLast((line) => line.startsWith("{")) ?? "{}";
 }

@@ -1,6 +1,7 @@
 // The Android emulator can put RGBA directly in a private mmap file. Keep
 // that mutable buffer separate from the immutable frames GPUI is decoding.
-import { closeSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, statfsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { closeSync, ftruncateSync, lstatSync, mkdtempSync, openSync, readSync, rmSync, statSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -52,6 +53,18 @@ export function runtimeDirectory() {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o077)) return null;
   return statfsSync(path).type === 0x01021994 ? path : null;
+}
+
+// Where frame pictures go, linked from the screen mod's folder: tmpfs on Linux,
+// the per-user temp folder on macOS. Writing a hard link's backing file would
+// report the drawn path as changed there, and Herdr would reload every frame.
+export function pictureDirectory() {
+  if (process.platform !== "darwin") return runtimeDirectory();
+  try {
+    const path = tmpdir();
+    const stat = statSync(path);
+    return stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077) ? path : null;
+  } catch { return null; }
 }
 
 export function openCapture(box) {

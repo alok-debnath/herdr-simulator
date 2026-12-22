@@ -30,7 +30,7 @@ Install **Node.js 22.15 or newer** and make sure Herdr can find it on your PATH.
 
 For Android, install the SDK platform tools and emulator, then create a virtual device in Android Studio with a system image matching your CPU. The launcher checks `ANDROID_HOME` and `ANDROID_SDK_ROOT` before using the default directory. It also honors `ANDROID_AVD_HOME` for virtual devices.
 
-For iOS, install Xcode, a simulator runtime and npm. The first launch downloads [serve-sim](https://github.com/EvanBacon/serve-sim) through npm.
+For iOS, install Xcode, a simulator runtime and npm. The first launch downloads [serve-sim](https://github.com/EvanBacon/serve-sim) through npm. If `xcode-select` points at the Command Line Tools, the mod uses the Xcode in `/Applications`; set `DEVELOPER_DIR` to choose another.
 
 ## Manage the simulator
 
@@ -110,6 +110,7 @@ In an isolated Linux Herdr 0.1.21 window with a read-only Pixel 6 emulator, the 
 | Symptom | What to try |
 | --- | --- |
 | No Android devices | Check the SDK path and create an AVD in Android Studio. Run `node mods/herdr-simulator/device-tools.mjs list` from the repo to inspect discovery. |
+| No iOS devices | Open the picker: it shows why iOS is missing. Install Xcode and an iOS runtime, then run `doctor`. |
 | Android is still starting | The mod waits up to 45 seconds for display dimensions. If **Retry now** appears, check the emulator with `adb devices` and retry. |
 | Android taps land in the wrong place | Choose **Reconnect display** to refresh the stream and touch coordinates while keeping apps open. |
 | Picture freezes, flickers or tears | Switch **Display** to **Compatibility** in the picker. |
@@ -119,7 +120,7 @@ In an isolated Linux Herdr 0.1.21 window with a read-only Pixel 6 emulator, the 
 
 ## Local data
 
-Screen and input traffic stays on the local machine. Android views share a helper on `127.0.0.1`. Where available, Linux uses private tmpfs storage under `$XDG_RUNTIME_DIR`. Other setups can use a hidden directory and hard links inside the screen mod. Helpers clean up their slots on normal disconnect. Compatibility mode and forced shutdowns can leave recent screen images in `mods/herdr-simulator-screen`.
+Screen and input traffic stays on the local machine. Android views share a helper on `127.0.0.1`. Where available, Linux uses private tmpfs storage under `$XDG_RUNTIME_DIR` and macOS uses the private per-user temp folder. Other setups can use a hidden directory and hard links inside the screen mod. Helpers clean up their slots on normal disconnect. Compatibility mode and forced shutdowns can leave recent screen images in `mods/herdr-simulator-screen`.
 
 ## Development
 

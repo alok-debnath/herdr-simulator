@@ -7,7 +7,7 @@ import { writeFile } from "fs/promises";
 import { serveSim, keyUsages, touchEdge } from "./serve-sim.js";
 import { tools } from "./tools.js";
 import { displayChoice, toggled } from "./display-mode.js";
-import { PLATFORMS, platformOf, listDevices } from "./devices.js";
+import { PLATFORMS, platformOf, listDevices, problems } from "./devices.js";
 import { imageAspect, parts } from "./multipart.js";
 import { logEvent } from "./events.js";
 
@@ -685,6 +685,9 @@ export default class Simulator extends View {
           .child(div().text_size(11).text_color(t.dim).child(d.unusable ? `${d.os} · ${d.unusable}` : d.os)))
         .when(d.id === target?.id, (el) => el.child(svg(`${ICONS}/check.svg`).size(14).mt(2).flex_none().text_color(t.foreground)))),
     ]);
+    for (const p of PLATFORMS) {
+      if (problems.has(p.id)) rows.push(div().px(12).py(6).text_size(11).text_color(t.dim).child(`${p.label}: ${problems.get(p.id)}`));
+    }
     if (this.phase.kind === "live") {
       const stats = [this.format, this.frameSize, this.rate ? `${this.rate} fps` : "Idle",
         this.rate && this.age != null ? `${this.age} ms` : null].filter(Boolean).join(" · ");

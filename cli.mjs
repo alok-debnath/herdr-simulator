@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
@@ -42,7 +43,10 @@ function check() {
     devices.length ? "Android devices: " + devices.join(", ") : "Create a virtual device in Android Studio.");
   let ios = false;
   if (process.platform === "darwin") {
-    const xcode = run("xcrun", ["simctl", "list", "devices", "available", "-j"]);
+    // The view's own Xcode lookup, so doctor reports what the view will find.
+    const source = readFileSync(new URL("mods/herdr-simulator/xcode.js", import.meta.url), "utf8");
+    const lookup = /WITH_XCODE = `([^`]*)`/.exec(source)[1];
+    const xcode = run("sh", ["-c", lookup + "exec xcrun simctl list devices available -j"]);
     if (xcode.status === 0) {
       const { devices } = JSON.parse(xcode.stdout);
       ios = Object.entries(devices).some(([id, list]) => id.includes("SimRuntime.iOS-") && list.length);

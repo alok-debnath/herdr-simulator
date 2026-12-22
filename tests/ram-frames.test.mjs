@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lstatSync, existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, existsSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ramFrames, shown } from "../mods/herdr-simulator/ram-frames.mjs";
-import { runtimeDirectory } from "../mods/herdr-simulator/capture.mjs";
+import { pictureDirectory } from "../mods/herdr-simulator/capture.mjs";
 
 function fixture(t) {
   const folder = mkdtempSync(join(tmpdir(), "herdr-test-"));
@@ -56,8 +56,8 @@ test("Each frame gets its own file, made before use; old ones go and close clean
   assert.deepEqual(readdirSync(folder), []);
 });
 
-// Links into a private runtime folder exist only on Linux tmpfs.
-test("Links a crashed run left are removed; other files are kept", { skip: !runtimeDirectory() && "no private tmpfs" }, (t) => {
+// Hosts without a private folder for pictures use hard links instead.
+test("Links a crashed run left are removed; other files are kept", { skip: !pictureDirectory() && "no private picture folder" }, (t) => {
   const folder = fixture(t);
   const ring = ramFrames("5554", assert.fail, assert.fail, folder);
   const left = readdirSync(folder).filter((name) => name.startsWith("ram-"));
@@ -70,13 +70,32 @@ test("Links a crashed run left are removed; other files are kept", { skip: !runt
   ring.close();
 });
 
+// Herdr reloads a picture when its path is reported changed, so filling a
+// frame's file must report nothing: only its name being made and removed.
+test("Writing a frame does not report the path a view draws", { skip: process.platform !== "darwin" && "macOS file events" }, async (t) => {
+  const folder = fixture(t);
+  const events = [];
+  const packets = {};
+  const ring = ramFrames("5554", (packet) => packets.next(packet), assert.fail, folder);
+  t.after(() => ring.close());
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const watcher = watch(folder, (_type, name) => events.push(name));
+  t.after(() => watcher.close());
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  events.length = 0;
+  const [packet] = await pump(ring, packets, 0, 1);
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.ok(!events.includes(named(packet)));
+});
+
 // Publishes frames as fast as the ring lets them out; resolves with the
 // packets, or stops after `ms` when the ring waits for a view's report.
 function pump(ring, packets, from, count, ms = 600) {
   return new Promise((resolve) => {
     const got = [];
     let index = from;
-    const timer = setTimeout(() => resolve(got), ms);
+    // Once stopped, a frame let out late must not offer more.
+    const timer = setTimeout(() => { packets.next = () => {}; resolve(got); }, ms);
     packets.next = (packet) => {
       got.push(packet);
       if (got.length === count) { clearTimeout(timer); resolve(got); }
